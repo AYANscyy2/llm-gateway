@@ -21,17 +21,46 @@ const (
 	HeaderLatency      = "X-Mock-Latency"       // sleep this long (time.ParseDuration) before responding
 	HeaderOutputTokens = "X-Mock-Output-Tokens" // number of words to emit; also reported as output_tokens
 	HeaderStopReason   = "X-Mock-Stop-Reason"   // end_turn (default) | max_tokens | stop_sequence
+
+	HeaderTTFT       = "X-Mock-TTFT"        // streaming: delay before the first content delta
+	HeaderChunkDelay = "X-Mock-Chunk-Delay" // streaming: delay between content deltas
+	HeaderFailAfter  = "X-Mock-Fail-After"  // streaming: emit an error event after this many content deltas
 )
 
-// Handler returns the mock's http.Handler. It's exported so the gateway's
-// integration tests can host it in-process with httptest.
-func Handler() http.Handler {
+// Options configure a mock instance. All fields are optional.
+type Options struct {
+	// OnCancel is called when a request's context is cancelled while the
+	// mock is still working on it (mid-sleep or mid-stream). Tests use it to
+	// prove that client disconnects and gateway shutdown reach upstream.
+	OnCancel func(r *http.Request)
+}
+
+// Mock is a configured mock provider.
+type Mock struct {
+	opts Options
+}
+
+// New builds a mock with the given options.
+func New(opts Options) *Mock { return &Mock{opts: opts} }
+
+// Handler returns a mock with default options. It's exported so the
+// gateway's integration tests can host it in-process with httptest.
+func Handler() http.Handler { return New(Options{}).Handler() }
+
+// Handler returns the mock's http.Handler.
+func (m *Mock) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("POST /v1/messages", anthropicMessages)
+	mux.HandleFunc("POST /v1/messages", m.anthropicMessages)
 	return mux
+}
+
+func (m *Mock) cancelled(r *http.Request) {
+	if m.opts.OnCancel != nil {
+		m.opts.OnCancel(r)
+	}
 }
 
 type controls struct {
@@ -39,6 +68,9 @@ type controls struct {
 	latency      time.Duration
 	outputTokens int
 	stopReason   string
+	ttft         time.Duration
+	chunkDelay   time.Duration
+	failAfter    int // -1 = never
 }
 
 func parseControls(r *http.Request) (controls, error) {
@@ -48,7 +80,7 @@ func parseControls(r *http.Request) (controls, error) {
 		}
 		return r.URL.Query().Get(strings.ToLower(h))
 	}
-	c := controls{outputTokens: 8, stopReason: "end_turn"}
+	c := controls{outputTokens: 8, stopReason: "end_turn", failAfter: -1}
 	if v := get(HeaderStatus); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 100 || n > 599 {
@@ -70,6 +102,25 @@ func parseControls(r *http.Request) (controls, error) {
 		}
 		c.outputTokens = n
 	}
+	for _, d := range []struct {
+		h   string
+		dst *time.Duration
+	}{{HeaderTTFT, &c.ttft}, {HeaderChunkDelay, &c.chunkDelay}} {
+		if v := get(d.h); v != "" {
+			dur, err := time.ParseDuration(v)
+			if err != nil || dur < 0 {
+				return c, fmt.Errorf("%s: invalid duration %q", d.h, v)
+			}
+			*d.dst = dur
+		}
+	}
+	if v := get(HeaderFailAfter); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return c, fmt.Errorf("%s: invalid count %q", HeaderFailAfter, v)
+		}
+		c.failAfter = n
+	}
 	if v := get(HeaderStopReason); v != "" {
 		switch v {
 		case "end_turn", "max_tokens", "stop_sequence":
@@ -88,6 +139,7 @@ type anthropicRequest struct {
 	MaxTokens int             `json:"max_tokens"`
 	System    string          `json:"system,omitempty"`
 	Messages  []anthropicTurn `json:"messages"`
+	Stream    bool            `json:"stream"`
 }
 
 type anthropicTurn struct {
@@ -125,7 +177,7 @@ func anthropicError(w http.ResponseWriter, status int, typ, msg string) {
 	})
 }
 
-func anthropicMessages(w http.ResponseWriter, r *http.Request) {
+func (m *Mock) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	c, err := parseControls(r)
 	if err != nil {
 		anthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -160,6 +212,7 @@ func anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-time.After(c.latency):
 		case <-r.Context().Done():
+			m.cancelled(r)
 			return
 		}
 	}
@@ -182,6 +235,10 @@ func anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	words := make([]string, c.outputTokens)
 	for i := range words {
 		words[i] = fmt.Sprintf("tok%d", i)
+	}
+	if req.Stream {
+		m.streamAnthropic(w, r, c, req, words)
+		return
 	}
 	resp := anthropicResponse{
 		ID:         "msg_mock_" + strconv.FormatInt(time.Now().UnixNano(), 36),
