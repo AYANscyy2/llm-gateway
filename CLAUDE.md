@@ -40,11 +40,15 @@ architecture for me.
 6. When something is genuinely hard, say so explicitly. Don't paper over it.
 
 ## Verification (must pass before claiming a phase is done)
-    gofmt -l .                 # must print nothing
+    gofmt -l .                         # must print nothing
     go vet ./...
-    go test -race -count=1 ./...
+    go test -race -count=1 ./...       # unit only
+    ./scripts/integration.sh           # starts compose postgres, runs -tags=integration
     docker compose up --build -d && ./scripts/smoke.sh
-Paste the actual output. Never claim tests pass without running them.
+(`make verify` runs all of the above.) Paste the actual output. Never claim
+tests pass without running them. Tests that need Postgres live behind
+`//go:build integration` and t.Fatal when LLMGW_TEST_DATABASE_URL is unset;
+they never skip.
 
 ## Code rules
 - No TODOs, stubs, commented-out code, or panics for control flow.
@@ -114,4 +118,4 @@ Details: docs/DECISIONS.md #6–#8.
 `internal/{store,auth,usage}`; `llmgw keys create`. Usage row written sync
 after the response on `context.WithoutCancel`; provider token counts, else
 `usage_source='estimated'`. Keys SHA-256 hashed, one lookup per request, no
-cache. Store tests need `LLMGW_TEST_DATABASE_URL`. Details: DECISIONS #9–#11.
+cache. Store tests are `-tags=integration` (`scripts/integration.sh`). Details: DECISIONS #9–#11.

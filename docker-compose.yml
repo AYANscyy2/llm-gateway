@@ -1,11 +1,14 @@
 services:
   postgres:
-    # Phase 6 switches this to pgvector/pgvector:pg16 when the extension is needed.
-    image: postgres:16-alpine
+    # glibc-based image with pgvector built in (Phase 6). Do NOT point an
+    # existing volume from a different image family at this: see DECISIONS #12.
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: llmgw
       POSTGRES_PASSWORD: llmgw
       POSTGRES_DB: llmgw
+    ports:
+      - "${PGPORT:-5433}:5432"   # host port for scripts/integration.sh; 5433 avoids a host postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

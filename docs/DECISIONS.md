@@ -212,3 +212,42 @@ a TTL cache is the obvious lever if it shows up.
 
 **Consequences.** `llmgw keys create --name X` is the only way to mint a
 key; the plaintext is printed once to stdout.
+
+## 12. Postgres image is pgvector/pgvector:pg16 from Phase 3; volumes are not portable across image families
+
+**Context.** Phase 3 briefly shipped `postgres:16-alpine` because Docker
+Hub was unreachable, with a note that "volumes carry over" to the pgvector
+image later. That was wrong.
+
+**Decision.** Use `pgvector/pgvector:pg16` (Debian, glibc) from Phase 3
+onward. Switching an existing data volume between the alpine (musl) and
+Debian (glibc) images is unsafe: the two libcs implement collations
+differently, so text indexes built under one can be out of order under the
+other, which Postgres reports as corruption (or worse, doesn't). The
+change from alpine therefore requires a fresh volume:
+
+    docker compose down -v      # destroys pgdata; there is no in-place path
+
+**Rejected.** Keeping alpine and switching in Phase 6. Same problem, later,
+with real data in the volume.
+
+**Consequences.** Any future image change touching libc or major version
+needs a dump/restore, never a volume reuse. The compose file says so.
+
+## 13. Integration tests are a build tag, not a skip
+
+**Context.** Store tests need Postgres. `t.Skip` when the URL was unset
+made `go test ./...` look green while exercising nothing.
+
+**Decision.** Files that need a database carry `//go:build integration`
+and `t.Fatal` when `LLMGW_TEST_DATABASE_URL` is unset. `go test ./...` is
+the hermetic unit suite; `scripts/integration.sh` starts the compose
+postgres (host port 5433, to avoid colliding with a local postgres on
+5432) and runs `-tags=integration ./...`. `make verify` runs unit,
+integration and smoke.
+
+**Rejected.** `t.Skip` with a message. A skip is silent in aggregate
+output and rots unnoticed.
+
+**Consequences.** `go vet` must be run with and without the tag or tagged
+files aren't checked.

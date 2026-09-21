@@ -1,3 +1,5 @@
+//go:build integration
+
 package store
 
 import (
@@ -12,14 +14,21 @@ import (
 	"llmgw/internal/usage"
 )
 
-// testStore connects to LLMGW_TEST_DATABASE_URL, resets the schema, and
-// migrates. Tests are skipped (visibly) when the variable is unset.
-func testStore(t *testing.T) *Store {
+// databaseURL returns LLMGW_TEST_DATABASE_URL or fails the test: with the
+// integration tag set, a missing database is a broken setup, not a skip.
+func databaseURL(t *testing.T) string {
 	t.Helper()
 	url := os.Getenv("LLMGW_TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("LLMGW_TEST_DATABASE_URL not set; skipping store integration tests")
+		t.Fatal("LLMGW_TEST_DATABASE_URL is not set; run via scripts/integration.sh")
 	}
+	return url
+}
+
+// testStore connects, resets the schema, and migrates.
+func testStore(t *testing.T) *Store {
+	t.Helper()
+	url := databaseURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	s, err := Open(ctx, url, 4)
@@ -37,9 +46,7 @@ func testStore(t *testing.T) *Store {
 }
 
 func TestOpenBadURL(t *testing.T) {
-	if os.Getenv("LLMGW_TEST_DATABASE_URL") == "" {
-		t.Skip("LLMGW_TEST_DATABASE_URL not set")
-	}
+	databaseURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, err := Open(ctx, "postgres://nobody:x@127.0.0.1:1/nope", 1); err == nil {
