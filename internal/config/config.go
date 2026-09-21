@@ -1,0 +1,207 @@
+// Package config loads and validates the gateway configuration.
+//
+// Provider/model topology comes from config.yaml; operational knobs (listen
+// address, drain timeout) come from environment variables so the same file
+// works across environments.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ProviderType identifies which wire protocol a provider speaks.
+type ProviderType string
+
+const (
+	ProviderAnthropic ProviderType = "anthropic"
+)
+
+// Provider is one upstream endpoint.
+type Provider struct {
+	Name      string       `yaml:"name"`
+	Type      ProviderType `yaml:"type"`
+	BaseURL   string       `yaml:"base_url"`
+	APIKeyEnv string       `yaml:"api_key_env"`
+	// APIKey is resolved from APIKeyEnv at load time; never serialized.
+	APIKey string `yaml:"-"`
+	// RequestTimeout bounds a whole non-streaming upstream call.
+	RequestTimeout time.Duration `yaml:"request_timeout"`
+}
+
+// Model maps a client-facing model name to an upstream provider and model.
+type Model struct {
+	Name          string `yaml:"name"`
+	Provider      string `yaml:"provider"`
+	UpstreamModel string `yaml:"upstream_model"`
+	// DefaultMaxTokens is used when the client omits max_tokens. Anthropic
+	// requires it. Zero means "use Defaults.MaxTokens".
+	DefaultMaxTokens int `yaml:"default_max_tokens"`
+}
+
+// Defaults are fallbacks applied to models that don't set their own.
+type Defaults struct {
+	MaxTokens int `yaml:"max_tokens"`
+}
+
+// File is the shape of config.yaml.
+type File struct {
+	Defaults  Defaults   `yaml:"defaults"`
+	Providers []Provider `yaml:"providers"`
+	Models    []Model    `yaml:"models"`
+}
+
+// Server holds operational settings sourced from the environment.
+type Server struct {
+	Addr         string
+	DrainTimeout time.Duration
+}
+
+// Config is the fully validated configuration.
+type Config struct {
+	Server    Server
+	Defaults  Defaults
+	Providers map[string]Provider
+	Models    map[string]Model
+}
+
+const (
+	defaultAddr           = ":8080"
+	defaultDrainTimeout   = 10 * time.Second
+	defaultMaxTokens      = 1024
+	defaultRequestTimeout = 60 * time.Second
+)
+
+// Load reads and validates config.yaml plus server settings from the
+// environment. lookupEnv is injectable so tests don't mutate the process env.
+func Load(path string, lookupEnv func(string) (string, bool)) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	return Parse(raw, lookupEnv)
+}
+
+// Parse validates a raw YAML document. Every validation error is reported
+// at once so a bad config is fixed in one round trip.
+func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
+	var f File
+	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&f); err != nil {
+		return nil, fmt.Errorf("config: parse yaml: %w", err)
+	}
+
+	var errs []error
+	cfg := &Config{
+		Defaults:  f.Defaults,
+		Providers: make(map[string]Provider, len(f.Providers)),
+		Models:    make(map[string]Model, len(f.Models)),
+	}
+	if cfg.Defaults.MaxTokens == 0 {
+		cfg.Defaults.MaxTokens = defaultMaxTokens
+	} else if cfg.Defaults.MaxTokens < 0 {
+		errs = append(errs, errors.New("defaults.max_tokens must be positive"))
+	}
+
+	if len(f.Providers) == 0 {
+		errs = append(errs, errors.New("at least one provider is required"))
+	}
+	for i, p := range f.Providers {
+		where := fmt.Sprintf("providers[%d]", i)
+		if p.Name == "" {
+			errs = append(errs, fmt.Errorf("%s: name is required", where))
+			continue
+		}
+		where = fmt.Sprintf("provider %q", p.Name)
+		if _, dup := cfg.Providers[p.Name]; dup {
+			errs = append(errs, fmt.Errorf("%s: duplicate name", where))
+			continue
+		}
+		switch p.Type {
+		case ProviderAnthropic:
+		case "":
+			errs = append(errs, fmt.Errorf("%s: type is required", where))
+		default:
+			errs = append(errs, fmt.Errorf("%s: unknown type %q (supported: %s)", where, p.Type, ProviderAnthropic))
+		}
+		if u, err := url.Parse(p.BaseURL); err != nil || u.Scheme == "" || u.Host == "" {
+			errs = append(errs, fmt.Errorf("%s: base_url %q must be an absolute http(s) URL", where, p.BaseURL))
+		}
+		if p.APIKeyEnv == "" {
+			errs = append(errs, fmt.Errorf("%s: api_key_env is required", where))
+		} else if v, ok := lookupEnv(p.APIKeyEnv); !ok || v == "" {
+			errs = append(errs, fmt.Errorf("%s: environment variable %s is not set", where, p.APIKeyEnv))
+		} else {
+			p.APIKey = v
+		}
+		if p.RequestTimeout == 0 {
+			p.RequestTimeout = defaultRequestTimeout
+		} else if p.RequestTimeout < 0 {
+			errs = append(errs, fmt.Errorf("%s: request_timeout must be positive", where))
+		}
+		cfg.Providers[p.Name] = p
+	}
+
+	if len(f.Models) == 0 {
+		errs = append(errs, errors.New("at least one model is required"))
+	}
+	for i, m := range f.Models {
+		where := fmt.Sprintf("models[%d]", i)
+		if m.Name == "" {
+			errs = append(errs, fmt.Errorf("%s: name is required", where))
+			continue
+		}
+		where = fmt.Sprintf("model %q", m.Name)
+		if _, dup := cfg.Models[m.Name]; dup {
+			errs = append(errs, fmt.Errorf("%s: duplicate name", where))
+			continue
+		}
+		if m.Provider == "" {
+			errs = append(errs, fmt.Errorf("%s: provider is required", where))
+		} else if _, ok := cfg.Providers[m.Provider]; !ok {
+			errs = append(errs, fmt.Errorf("%s: provider %q is not defined", where, m.Provider))
+		}
+		if m.UpstreamModel == "" {
+			errs = append(errs, fmt.Errorf("%s: upstream_model is required", where))
+		}
+		if m.DefaultMaxTokens < 0 {
+			errs = append(errs, fmt.Errorf("%s: default_max_tokens must be positive", where))
+		} else if m.DefaultMaxTokens == 0 {
+			m.DefaultMaxTokens = cfg.Defaults.MaxTokens
+		}
+		cfg.Models[m.Name] = m
+	}
+
+	srv, err := serverFromEnv(lookupEnv)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cfg.Server = srv
+
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("config: %w", errors.Join(errs...))
+	}
+	return cfg, nil
+}
+
+func serverFromEnv(lookupEnv func(string) (string, bool)) (Server, error) {
+	s := Server{Addr: defaultAddr, DrainTimeout: defaultDrainTimeout}
+	if v, ok := lookupEnv("LLMGW_ADDR"); ok && v != "" {
+		s.Addr = v
+	}
+	if v, ok := lookupEnv("LLMGW_DRAIN_TIMEOUT"); ok && v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return s, fmt.Errorf("LLMGW_DRAIN_TIMEOUT %q must be a positive duration (e.g. 10s)", v)
+		}
+		s.DrainTimeout = d
+	}
+	return s, nil
+}

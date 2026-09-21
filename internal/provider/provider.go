@@ -1,0 +1,67 @@
+// Package provider defines the interface every upstream adapter implements
+// and the error types the gateway uses to map failures to client responses.
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"llmgw/internal/openai"
+)
+
+// Provider is a single upstream that can complete a chat request. It takes
+// and returns the gateway's canonical OpenAI-shaped types; translation to
+// the upstream's wire format is the implementation's job.
+type Provider interface {
+	ChatCompletion(ctx context.Context, upstreamModel string, req *openai.ChatRequest) (*openai.ChatResponse, error)
+}
+
+// UnsupportedParamError is returned when a request uses a parameter the
+// provider (or this phase) cannot honor. The gateway maps it to 400.
+type UnsupportedParamError struct {
+	Param  string
+	Reason string
+}
+
+func (e *UnsupportedParamError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("parameter %q is not supported: %s", e.Param, e.Reason)
+	}
+	return fmt.Sprintf("parameter %q is not supported", e.Param)
+}
+
+// UpstreamError is returned when the upstream answered with a non-2xx
+// status. Retryable is decided by the adapter (429, 5xx, overloaded).
+type UpstreamError struct {
+	Status    int
+	Retryable bool
+	// Message is the upstream's own error text, safe to log but not
+	// necessarily safe to forward verbatim.
+	Message string
+}
+
+func (e *UpstreamError) Error() string {
+	return fmt.Sprintf("upstream status %d (retryable=%t): %s", e.Status, e.Retryable, e.Message)
+}
+
+// Sentinel errors for failures that happen before any upstream status exists.
+var (
+	// ErrUpstreamTimeout: the per-request deadline expired. Retryable.
+	ErrUpstreamTimeout = errors.New("upstream timeout")
+	// ErrUpstreamUnavailable: connection refused/reset, DNS failure. Retryable.
+	ErrUpstreamUnavailable = errors.New("upstream unavailable")
+	// ErrUpstreamMalformed: upstream returned 2xx with a body we can't parse. Not retryable.
+	ErrUpstreamMalformed = errors.New("upstream returned malformed response")
+)
+
+// IsRetryable reports whether err represents a transient upstream failure.
+// Phase 1 doesn't retry; the classification is surfaced in logs and used
+// by later phases.
+func IsRetryable(err error) bool {
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		return ue.Retryable
+	}
+	return errors.Is(err, ErrUpstreamTimeout) || errors.Is(err, ErrUpstreamUnavailable)
+}

@@ -1,0 +1,97 @@
+# llmgw — OpenAI-compatible LLM gateway in Go
+
+Portfolio project demonstrating backend systems work. Correctness and
+measurability > feature count. Every claim in the README must be backed by a
+test or a benchmark run committed to the repo.
+
+## About me
+Strong in TypeScript/Next.js/Postgres. Newer to Go: I read it fine, haven't
+shipped a concurrent Go service. When a Go idiom first appears (goroutine
+lifecycle, context cancellation, channel vs mutex, io.Reader composition,
+http.Flusher, errgroup-style patterns), explain it in 2–4 sentences in chat and
+leave a short comment in code only where it's non-obvious. Don't simplify the
+architecture for me.
+
+## Stack
+- Go 1.23+, stdlib-first. `net/http` with `http.ServeMux` method routing, no framework.
+- Logging: `log/slog`, JSON handler. request_id on every line via context.
+- Postgres 16 + pgvector. Config: env vars + `config.yaml` for providers/models.
+- Pre-approved deps:
+  - `github.com/jackc/pgx/v5`: pooling, native types; lib/pq is in maintenance mode
+  - `github.com/pgvector/pgvector-go`: vector type for pgx
+  - `gopkg.in/yaml.v3`: no stdlib YAML
+- Any other dependency (including test-only ones): stop, justify it in one
+  paragraph versus the stdlib alternative, and wait for approval.
+- Migrations: plain SQL files via `embed`, applied at startup. No migration framework.
+
+## Workflow (strict)
+1. Work on the current phase only. Do not create files or scaffolding for later phases.
+2. Before writing code for a phase, output:
+   - Package/file changes (tree + one line per package)
+   - The key design decision and the alternative you rejected (3–4 sentences)
+   - Acceptance criteria as a checklist
+   - Planned test cases (table-driven where it fits)
+   Then STOP and wait for my go-ahead.
+3. After approval: implement with tests in the same change, run verification,
+   append the decision to `docs/DECISIONS.md` (context / decision / rejected
+   alternative / consequences), and commit with a conventional commit message.
+4. If a phase is too big for one reviewable change, propose a split before starting.
+5. Push back if I ask for something that makes the system worse. Say why.
+6. When something is genuinely hard, say so explicitly. Don't paper over it.
+
+## Verification (must pass before claiming a phase is done)
+    gofmt -l .                 # must print nothing
+    go vet ./...
+    go test -race -count=1 ./...
+    docker compose up --build -d && ./scripts/smoke.sh
+Paste the actual output. Never claim tests pass without running them.
+
+## Code rules
+- No TODOs, stubs, commented-out code, or panics for control flow.
+- `context.Context` is the first param. Never store it in a struct.
+- Every goroutine has a clear owner and exit condition. Tests must show no
+  leaked goroutines (propose a mechanism; a test-only dep counts as a dep).
+- Wrap errors with `%w`. Classify upstream errors with sentinel/typed errors
+  (retryable vs not). Clients always get OpenAI-shaped error JSON.
+- No global mutable state. Config and dependencies are passed explicitly.
+- Outbound HTTP: never use `http.Client.Timeout` on streaming paths (it kills
+  long streams). Use per-request context deadlines + Transport
+  `ResponseHeaderTimeout`.
+- API keys are stored hashed (SHA-256), never plaintext. Never log keys or prompts.
+
+## Mock provider (`cmd/mockprovider`)
+Separate binary. Speaks OpenAI and Anthropic wire formats. Behavior is
+controlled per request (header or query) so tests are deterministic:
+fixed latency, time-to-first-token, inter-chunk delay, output token count,
+forced status (429/500/503), fail-after-N-chunks, and later a deterministic
+embeddings endpoint (hash-seeded vectors, so similarity tests are reproducible).
+Grow it per phase; each phase adds only the behaviors that phase's tests need.
+
+## Known hard problems (decide explicitly when we reach them)
+- Streaming token counting: prefer provider-reported usage (OpenAI
+  `stream_options.include_usage`, Anthropic `message_start`/`message_delta`
+  usage). Any fallback estimate is stored flagged as estimated.
+- TPM rate limiting: output tokens are unknown upfront. Reserve based on
+  max_tokens (or a configured default), reconcile after completion.
+- Retry commit point: once any byte (including status/headers) reaches the
+  client, no retry. Decide whether to delay writing headers until the first
+  successful upstream event, to keep pre-first-token failover possible.
+- Semantic cache: must be scoped per API key (otherwise cross-tenant leakage).
+  The cache key includes model + sampling params. Decide the policy for
+  temperature > 0 and how cached responses are served on streaming requests.
+- Graceful shutdown: `Server.Shutdown` waits on active handlers. Needs a drain
+  deadline, after which in-flight upstream requests are cancelled.
+
+## Benchmarks (Phase 7)
+- Added latency = gateway p50/p95/p99 minus direct-to-mock at identical mock
+  latency, same machine.
+- Record hardware, Go version, concurrency, and mock settings with results.
+- README numbers come only from a committed script run, never estimates.
+
+## Definition of done (project)
+`docker compose up` works with no manual steps. README has real benchmark
+numbers, an architecture diagram (Mermaid), and a "what I'd do differently at
+scale" section.
+
+## Approved decisions
+(Append the package layout and key decisions here once approved.)
