@@ -12,6 +12,7 @@ type Request struct {
 	Temperature   *float64  `json:"temperature,omitempty"`
 	TopP          *float64  `json:"top_p,omitempty"`
 	Metadata      *Metadata `json:"metadata,omitempty"`
+	Stream        bool      `json:"stream,omitempty"`
 }
 
 // Message is one conversational turn. Content is a plain string here; the

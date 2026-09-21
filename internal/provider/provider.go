@@ -17,6 +17,35 @@ type Provider interface {
 	ChatCompletion(ctx context.Context, upstreamModel string, req *openai.ChatRequest) (*openai.ChatResponse, error)
 }
 
+// StreamProvider is implemented by upstreams that can stream a response.
+type StreamProvider interface {
+	// Stream opens the upstream request and returns once the upstream has
+	// committed to a 2xx status. Errors before that point are ordinary
+	// provider errors and can still become a normal HTTP error response.
+	Stream(ctx context.Context, upstreamModel string, req *openai.ChatRequest) (Stream, error)
+}
+
+// Stream yields translated chunks one at a time. Next returns io.EOF after
+// the upstream signalled a clean end of message; any other error means the
+// stream was cut short. Close releases the upstream connection and must be
+// called exactly once; it is safe to call after an error.
+type Stream interface {
+	Next() (*openai.ChatChunk, error)
+	Close() error
+}
+
+// StreamError is an error event the upstream sent mid-stream, after its
+// HTTP status was already 2xx.
+type StreamError struct {
+	Type      string
+	Message   string
+	Retryable bool
+}
+
+func (e *StreamError) Error() string {
+	return fmt.Sprintf("upstream stream error (%s, retryable=%t): %s", e.Type, e.Retryable, e.Message)
+}
+
 // UnsupportedParamError is returned when a request uses a parameter the
 // provider (or this phase) cannot honor. The gateway maps it to 400.
 type UnsupportedParamError struct {
@@ -62,6 +91,10 @@ func IsRetryable(err error) bool {
 	var ue *UpstreamError
 	if errors.As(err, &ue) {
 		return ue.Retryable
+	}
+	var se *StreamError
+	if errors.As(err, &se) {
+		return se.Retryable
 	}
 	return errors.Is(err, ErrUpstreamTimeout) || errors.Is(err, ErrUpstreamUnavailable)
 }

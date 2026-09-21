@@ -17,8 +17,8 @@ func TranslateRequest(upstreamModel string, req *openai.ChatRequest) (*Request, 
 	if len(req.Unsupported) > 0 {
 		return nil, &provider.UnsupportedParamError{Param: req.Unsupported[0], Reason: "not supported by this gateway"}
 	}
-	if req.Stream {
-		return nil, &provider.UnsupportedParamError{Param: "stream", Reason: "streaming is not supported yet"}
+	if req.StreamOptions != nil && !req.Stream {
+		return nil, &provider.UnsupportedParamError{Param: "stream_options", Reason: "only allowed when stream is true"}
 	}
 	if req.N != nil && *req.N != 1 {
 		return nil, &provider.UnsupportedParamError{Param: "n", Reason: "only n=1 is supported"}
@@ -32,6 +32,7 @@ func TranslateRequest(upstreamModel string, req *openai.ChatRequest) (*Request, 
 		StopSequences: req.Stop,
 		Temperature:   req.Temperature,
 		TopP:          req.TopP,
+		Stream:        req.Stream,
 	}
 	// max_completion_tokens is the newer OpenAI name; it wins if both are set.
 	switch {

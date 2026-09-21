@@ -23,6 +23,7 @@ services:
       LLMGW_ADDR: ":8080"
       LLMGW_CONFIG: /etc/llmgw/config.yaml
       LLMGW_DRAIN_TIMEOUT: 10s
+      LLMGW_WRITE_TIMEOUT: 30s
       ANTHROPIC_API_KEY: mock-key
     volumes:
       - ./config.yaml:/etc/llmgw/config.yaml:ro

@@ -57,7 +57,12 @@ func TestTranslateRequest(t *testing.T) {
 		{name: "missing max_tokens", in: openai.ChatRequest{Messages: []openai.Message{user("x")}}, wantParam: "max_tokens"},
 		{name: "zero max_tokens", in: openai.ChatRequest{MaxTokens: ip(0), Messages: []openai.Message{user("x")}}, wantParam: "max_tokens"},
 		{name: "n>1", in: openai.ChatRequest{MaxTokens: ip(10), N: ip(2), Messages: []openai.Message{user("x")}}, wantParam: "n"},
-		{name: "stream", in: openai.ChatRequest{MaxTokens: ip(10), Stream: true, Messages: []openai.Message{user("x")}}, wantParam: "stream"},
+		{
+			name: "stream flag passed through",
+			in:   openai.ChatRequest{MaxTokens: ip(10), Stream: true, StreamOptions: &openai.StreamOptions{IncludeUsage: true}, Messages: []openai.Message{user("x")}},
+			want: &Request{Model: "up", MaxTokens: 10, Stream: true, Messages: []Message{{"user", "x"}}},
+		},
+		{name: "stream_options without stream", in: openai.ChatRequest{MaxTokens: ip(10), StreamOptions: &openai.StreamOptions{}, Messages: []openai.Message{user("x")}}, wantParam: "stream_options"},
 		{name: "unknown field", in: openai.ChatRequest{MaxTokens: ip(10), Unsupported: []string{"tools"}, Messages: []openai.Message{user("x")}}, wantParam: "tools"},
 		{name: "tool role", in: openai.ChatRequest{MaxTokens: ip(10), Messages: []openai.Message{user("x"), {Role: "tool", Content: "r"}}}, wantParam: "messages[1].role"},
 		{name: "unknown role", in: openai.ChatRequest{MaxTokens: ip(10), Messages: []openai.Message{{Role: "robot", Content: "r"}}}, wantParam: "messages[0].role"},

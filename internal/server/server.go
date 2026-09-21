@@ -26,6 +26,10 @@ func Run(ctx context.Context, ln net.Listener, drain time.Duration, h http.Handl
 	baseCtx, cancelInflight := context.WithCancel(context.Background())
 	defer cancelInflight()
 
+	// WriteTimeout is deliberately unset: it is one fixed deadline measured
+	// from the end of the request headers, so it would kill any stream that
+	// outlives it. Streaming handlers set a rolling per-write deadline via
+	// http.ResponseController instead (see sse.Writer).
 	srv := &http.Server{
 		Handler:           h,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },

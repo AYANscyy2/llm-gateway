@@ -89,3 +89,62 @@ provider.
 
 **Consequences.** Cancelled handlers see `context.Canceled` and answer 499
 `request_cancelled`; the mapping is distinct from upstream failures.
+
+## 6. Streaming is a synchronous pull loop in the handler goroutine (Phase 2)
+
+**Context.** Anthropic SSE must become OpenAI chunk SSE with no buffering,
+correct backpressure, and cancellation in both directions.
+
+**Decision.** `provider.Stream.Next()` reads one upstream event and returns
+the translated chunk; `gateway.streamCompletion` loops `Next → Send →
+flush` on the handler's own goroutine. Both blocking calls (upstream body
+read, client write) share `r.Context()`, so a client disconnect cancels
+the upstream read and a stalled client stops us reading upstream. One
+goroutine per stream, owned by net/http.
+
+**Rejected.** Producer goroutine + channel (or `io.Pipe`). It adds a
+buffer (violating "no buffering"), a second cancellation path to avoid
+leaking the producer, and a race between reader and writer errors. The one
+case it earns its keep, pre-first-token failover, is Phase 5 and can live
+inside the provider's `Stream` without touching the loop.
+
+**Consequences.** Per-stream idle timeout is the provider's
+`request_timeout` re-armed on every event (`time.AfterFunc` cancelling the
+stream context). Translation state (id, usage, pending usage chunk) lives
+in the `stream` struct, not in the handler.
+
+## 7. Error timing defines the commit point (Phase 2)
+
+**Context.** Once a 200 and SSE headers are on the wire the status can't
+change, but the client still needs to know the stream failed.
+
+**Decision.** `Stream()` returns only after the upstream status is known.
+A non-2xx there is an ordinary provider error → JSON body with the Phase 1
+status mapping. After `sse.Writer.WriteHeader` (the commit point), any
+failure emits one `data: {"error":{...}}` event and closes the connection
+**without** `data: [DONE]`. Clients distinguish completion (`[DONE]`),
+failure (error event), and network cut (neither).
+
+**Rejected.** Delaying headers until the first content delta. It would
+widen the retryable window (Phase 5) at the cost of TTFT and a more
+complex handler; revisit when failover exists, the loop shape allows it.
+
+**Consequences.** Phase 5 retries are legal only before the commit point.
+Retryability is classified today (`provider.IsRetryable`, `StreamError`).
+
+## 8. No server WriteTimeout; per-write deadlines via ResponseController (Phase 2)
+
+**Context.** `http.Server.WriteTimeout` is one deadline from the end of
+request headers; any stream longer than it dies mid-flight.
+
+**Decision.** Leave `WriteTimeout` unset. `sse.Writer.Send` calls
+`ResponseController.SetWriteDeadline(now + LLMGW_WRITE_TIMEOUT)` before
+every event, so a client that stops reading is cut after one timeout while
+a healthy stream runs indefinitely. `ReadHeaderTimeout` and the transport's
+`ResponseHeaderTimeout` remain.
+
+**Rejected.** A very large `WriteTimeout`. Still a cliff, and it silently
+caps the maximum stream length.
+
+**Consequences.** Non-streaming responses inherit no write deadline;
+they're a single small write and the drain timeout bounds them.

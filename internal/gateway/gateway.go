@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"llmgw/internal/config"
 	"llmgw/internal/middleware"
@@ -29,8 +30,9 @@ type Route struct {
 
 // Gateway holds the routing table and shared dependencies.
 type Gateway struct {
-	routes map[string]Route
-	logger *slog.Logger
+	routes       map[string]Route
+	logger       *slog.Logger
+	writeTimeout time.Duration
 }
 
 // New builds the gateway from validated config plus a provider instance per
@@ -45,7 +47,7 @@ func New(cfg *config.Config, providers map[string]provider.Provider, logger *slo
 		}
 		routes[name] = Route{Provider: p, UpstreamModel: m.UpstreamModel, DefaultMaxTokens: m.DefaultMaxTokens}
 	}
-	return &Gateway{routes: routes, logger: logger}, nil
+	return &Gateway{routes: routes, logger: logger, writeTimeout: cfg.Server.WriteTimeout}, nil
 }
 
 // Handler returns the fully wired http.Handler including middleware.
@@ -88,6 +90,10 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		d := route.DefaultMaxTokens
 		req.MaxTokens = &d
 	}
+	if req.Stream {
+		g.streamCompletion(ctx, w, route, req)
+		return
+	}
 
 	resp, err := route.Provider.ChatCompletion(ctx, route.UpstreamModel, req)
 	if err != nil {
@@ -102,21 +108,44 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeProviderError is the single place provider failures become client
-// responses. Upstream details go to the log; the client gets a stable
-// OpenAI-shaped error and a status that tells it whether to retry.
+// responses (before any body has been written).
 func (g *Gateway) writeProviderError(ctx context.Context, w http.ResponseWriter, err error) {
+	status, detail := g.mapProviderError(ctx, err)
+	param, code := "", ""
+	if detail.Param != nil {
+		param = *detail.Param
+	}
+	if detail.Code != nil {
+		code = *detail.Code
+	}
+	openai.WriteError(w, status, detail.Type, detail.Message, param, code)
+}
+
+// mapProviderError classifies err into an HTTP status and OpenAI error
+// detail, logging upstream specifics that must not reach the client.
+func (g *Gateway) mapProviderError(ctx context.Context, err error) (int, openai.ErrorDetail) {
+	detail := func(typ, msg, param, code string) openai.ErrorDetail {
+		d := openai.ErrorDetail{Type: typ, Message: msg}
+		if param != "" {
+			d.Param = &param
+		}
+		if code != "" {
+			d.Code = &code
+		}
+		return d
+	}
+
 	var unsupported *provider.UnsupportedParamError
 	var upstream *provider.UpstreamError
+	var streamErr *provider.StreamError
 	switch {
 	case errors.As(err, &unsupported):
-		openai.WriteError(w, http.StatusBadRequest, openai.ErrTypeInvalidRequest, unsupported.Error(), unsupported.Param, "unsupported_parameter")
-		return
+		return http.StatusBadRequest, detail(openai.ErrTypeInvalidRequest, unsupported.Error(), unsupported.Param, "unsupported_parameter")
 	case errors.Is(err, context.Canceled):
 		// Client disconnected or server draining: nobody is listening, but
-		// write something sane in case the connection is still open.
+		// answer sanely in case the connection is still open.
 		g.logger.InfoContext(ctx, "request cancelled", slog.String("err", err.Error()))
-		openai.WriteError(w, 499, openai.ErrTypeAPI, "request cancelled", "", "request_cancelled")
-		return
+		return 499, detail(openai.ErrTypeAPI, "request cancelled", "", "request_cancelled")
 	}
 
 	g.logger.ErrorContext(ctx, "upstream error",
@@ -127,22 +156,27 @@ func (g *Gateway) writeProviderError(ctx context.Context, w http.ResponseWriter,
 	case errors.As(err, &upstream):
 		switch {
 		case upstream.Status == http.StatusTooManyRequests:
-			openai.WriteError(w, http.StatusTooManyRequests, openai.ErrTypeRateLimit, "upstream rate limit exceeded, retry later", "", "rate_limit_exceeded")
+			return http.StatusTooManyRequests, detail(openai.ErrTypeRateLimit, "upstream rate limit exceeded, retry later", "", "rate_limit_exceeded")
 		case upstream.Status == http.StatusUnauthorized, upstream.Status == http.StatusForbidden:
 			// Our credential, not the client's: never surface as 401.
-			openai.WriteError(w, http.StatusInternalServerError, openai.ErrTypeAPI, "gateway is misconfigured for this provider", "", "upstream_auth_error")
+			return http.StatusInternalServerError, detail(openai.ErrTypeAPI, "gateway is misconfigured for this provider", "", "upstream_auth_error")
 		case upstream.Status == http.StatusBadRequest:
 			// A 400 from upstream means our translation produced something
 			// it rejected; that's a gateway bug, not a client error.
-			openai.WriteError(w, http.StatusBadGateway, openai.ErrTypeAPI, "upstream rejected the translated request", "", "upstream_bad_request")
+			return http.StatusBadGateway, detail(openai.ErrTypeAPI, "upstream rejected the translated request", "", "upstream_bad_request")
 		default:
-			openai.WriteError(w, http.StatusBadGateway, openai.ErrTypeAPI, "upstream provider error", "", "upstream_error")
+			return http.StatusBadGateway, detail(openai.ErrTypeAPI, "upstream provider error", "", "upstream_error")
 		}
+	case errors.As(err, &streamErr):
+		if streamErr.Type == "rate_limit_error" {
+			return http.StatusTooManyRequests, detail(openai.ErrTypeRateLimit, "upstream rate limit exceeded, retry later", "", "rate_limit_exceeded")
+		}
+		return http.StatusBadGateway, detail(openai.ErrTypeAPI, "upstream provider error during stream", "", "upstream_stream_error")
 	case errors.Is(err, provider.ErrUpstreamTimeout):
-		openai.WriteError(w, http.StatusGatewayTimeout, openai.ErrTypeTimeout, "upstream provider timed out", "", "upstream_timeout")
+		return http.StatusGatewayTimeout, detail(openai.ErrTypeTimeout, "upstream provider timed out", "", "upstream_timeout")
 	case errors.Is(err, provider.ErrUpstreamUnavailable):
-		openai.WriteError(w, http.StatusBadGateway, openai.ErrTypeAPI, "upstream provider unavailable", "", "upstream_unavailable")
+		return http.StatusBadGateway, detail(openai.ErrTypeAPI, "upstream provider unavailable", "", "upstream_unavailable")
 	default:
-		openai.WriteError(w, http.StatusBadGateway, openai.ErrTypeAPI, "upstream provider error", "", "upstream_error")
+		return http.StatusBadGateway, detail(openai.ErrTypeAPI, "upstream provider error", "", "upstream_error")
 	}
 }

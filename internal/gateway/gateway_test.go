@@ -36,8 +36,13 @@ type harness struct {
 
 func newHarness(t *testing.T, apiKey string, timeout time.Duration) *harness {
 	t.Helper()
+	return newHarnessWithMock(t, apiKey, timeout, mockprovider.Options{})
+}
+
+func newHarnessWithMock(t *testing.T, apiKey string, timeout time.Duration, opts mockprovider.Options) *harness {
+	t.Helper()
 	h := &harness{logs: &bytes.Buffer{}}
-	inner := mockprovider.Handler()
+	inner := mockprovider.New(opts).Handler()
 	h.mock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		for k, v := range h.mockHdrs {
@@ -48,11 +53,21 @@ func newHarness(t *testing.T, apiKey string, timeout time.Duration) *harness {
 	}))
 	t.Cleanup(h.mock.Close)
 
+	logger := slog.New(middleware.NewLogHandler(slog.NewJSONHandler(h.logs, nil)))
+	h.gw = httptest.NewServer(newGateway(t, h.mock.URL, apiKey, timeout, logger).Handler())
+	t.Cleanup(h.gw.Close)
+	return h
+}
+
+// newGateway builds a gateway with one Anthropic provider at mockURL and
+// one model "gpt-test" (default_max_tokens 77).
+func newGateway(t *testing.T, mockURL, apiKey string, timeout time.Duration, logger *slog.Logger) *gateway.Gateway {
+	t.Helper()
 	cfg, err := config.Parse([]byte(`
 providers:
   - name: mock
     type: anthropic
-    base_url: `+h.mock.URL+`
+    base_url: `+mockURL+`
     api_key_env: KEY
 models:
   - name: gpt-test
@@ -63,17 +78,30 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
-	logger := slog.New(middleware.NewLogHandler(slog.NewJSONHandler(h.logs, nil)))
-	providers := map[string]provider.Provider{
-		"mock": anthropic.New(h.mock.URL, apiKey, timeout),
-	}
-	gw, err := gateway.New(cfg, providers, logger)
+	gw, err := gateway.New(cfg, map[string]provider.Provider{"mock": anthropic.New(mockURL, apiKey, timeout)}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.gw = httptest.NewServer(gw.Handler())
-	t.Cleanup(h.gw.Close)
-	return h
+	return gw
+}
+
+// newGatewayFor serves a gateway pointed at an arbitrary upstream URL.
+func newGatewayFor(t *testing.T, upstreamURL string, timeout time.Duration) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(newGateway(t, upstreamURL, "k", timeout, slog.New(slog.DiscardHandler)).Handler())
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// newRawMock answers every request with a fixed SSE body and closes.
+func newRawMock(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 // keyOnly satisfies the config's api_key_env lookup and nothing else.
@@ -146,7 +174,7 @@ func TestChatCompletions(t *testing.T) {
 		{name: "missing model", body: `{"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "model"},
 		{name: "malformed json", body: `{"model":`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest},
 		{name: "unsupported param tools", body: `{"model":"gpt-test","tools":[{"type":"function"}],"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "tools", wantCode: "unsupported_parameter"},
-		{name: "unsupported param stream", body: `{"model":"gpt-test","stream":true,"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "stream"},
+		{name: "stream_options without stream", body: `{"model":"gpt-test","stream_options":{"include_usage":true},"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "stream_options"},
 		{name: "unsupported n=2", body: `{"model":"gpt-test","n":2,"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "n"},
 		{name: "empty messages", body: `{"model":"gpt-test","messages":[]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "messages"},
 		{name: "upstream 429", body: okReq, mock: map[string]string{mockprovider.HeaderStatus: "429"}, wantStatus: 429, wantType: openai.ErrTypeRateLimit, wantCode: "rate_limit_exceeded"},

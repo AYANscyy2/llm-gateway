@@ -61,6 +61,9 @@ type File struct {
 type Server struct {
 	Addr         string
 	DrainTimeout time.Duration
+	// WriteTimeout bounds a single response write (one SSE event or one
+	// JSON body), not the whole response. See sse.Writer.
+	WriteTimeout time.Duration
 }
 
 // Config is the fully validated configuration.
@@ -74,6 +77,7 @@ type Config struct {
 const (
 	defaultAddr           = ":8080"
 	defaultDrainTimeout   = 10 * time.Second
+	defaultWriteTimeout   = 30 * time.Second
 	defaultMaxTokens      = 1024
 	defaultRequestTimeout = 60 * time.Second
 )
@@ -192,16 +196,23 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 }
 
 func serverFromEnv(lookupEnv func(string) (string, bool)) (Server, error) {
-	s := Server{Addr: defaultAddr, DrainTimeout: defaultDrainTimeout}
+	s := Server{Addr: defaultAddr, DrainTimeout: defaultDrainTimeout, WriteTimeout: defaultWriteTimeout}
 	if v, ok := lookupEnv("LLMGW_ADDR"); ok && v != "" {
 		s.Addr = v
 	}
-	if v, ok := lookupEnv("LLMGW_DRAIN_TIMEOUT"); ok && v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil || d <= 0 {
-			return s, fmt.Errorf("LLMGW_DRAIN_TIMEOUT %q must be a positive duration (e.g. 10s)", v)
+	for _, d := range []struct {
+		env string
+		dst *time.Duration
+	}{{"LLMGW_DRAIN_TIMEOUT", &s.DrainTimeout}, {"LLMGW_WRITE_TIMEOUT", &s.WriteTimeout}} {
+		v, ok := lookupEnv(d.env)
+		if !ok || v == "" {
+			continue
 		}
-		s.DrainTimeout = d
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return s, fmt.Errorf("%s %q must be a positive duration (e.g. 10s)", d.env, v)
+		}
+		*d.dst = dur
 	}
 	return s, nil
 }

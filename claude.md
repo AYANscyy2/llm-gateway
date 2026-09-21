@@ -102,3 +102,10 @@ Unsupported params → 400, never dropped. Upstream errors mapped in one place
 (`gateway.writeProviderError`), never proxied verbatim. Leak check is stdlib
 (`testutil.NoLeaks`). Shutdown = drain, then cancel in-flight via BaseContext.
 Details: docs/DECISIONS.md #1–#5.
+
+### Phase 2 (approved 2026-09-21)
+`internal/sse` (reader/writer). Streaming = synchronous pull loop in the
+handler goroutine, no producer goroutine. Commit point = SSE headers
+written; before → JSON error, after → error event without `[DONE]`. No
+`WriteTimeout`; rolling per-write deadline via `ResponseController`.
+Details: docs/DECISIONS.md #6–#8.

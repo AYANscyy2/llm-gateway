@@ -1,5 +1,6 @@
 # Provider/model topology. Operational settings come from env:
-#   LLMGW_ADDR (default :8080), LLMGW_DRAIN_TIMEOUT (default 10s), LLMGW_CONFIG (default ./config.yaml)
+#   LLMGW_ADDR (default :8080), LLMGW_DRAIN_TIMEOUT (default 10s),
+#   LLMGW_WRITE_TIMEOUT (default 30s, per SSE event), LLMGW_CONFIG (default ./config.yaml)
 defaults:
   max_tokens: 1024
 
