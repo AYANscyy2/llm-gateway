@@ -2,7 +2,9 @@ package gateway_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,7 +21,9 @@ import (
 	"llmgw/internal/openai"
 	"llmgw/internal/provider"
 	"llmgw/internal/provider/anthropic"
+	"llmgw/internal/store"
 	"llmgw/internal/testutil"
+	"llmgw/internal/usage"
 )
 
 // harness hosts the gateway and the mock in-process. Mock behavior is set
@@ -29,9 +33,82 @@ type harness struct {
 	gw   *httptest.Server
 	mock *httptest.Server
 	logs *bytes.Buffer
+	rec  *fakeRecorder
 
 	mu       sync.Mutex
 	mockHdrs map[string]string
+}
+
+// testKey is the only key the fake authenticator accepts.
+const testKey = "llmgw_testkey"
+
+type fakeAuth struct{}
+
+func (fakeAuth) LookupKey(_ context.Context, plaintext string) (store.Key, error) {
+	if plaintext == testKey {
+		return store.Key{ID: 7, Name: "test"}, nil
+	}
+	return store.Key{}, store.ErrKeyNotFound
+}
+
+// fakeRecorder captures usage events; fail makes RecordUsage return an error.
+type fakeRecorder struct {
+	mu     sync.Mutex
+	events []usage.Event
+	// ctxState records, at call time, whether ctx was live and had a deadline.
+	ctxState []struct {
+		err      error
+		deadline bool
+	}
+	fail bool
+}
+
+func (f *fakeRecorder) RecordUsage(ctx context.Context, ev usage.Event) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, ev)
+	_, hasDeadline := ctx.Deadline()
+	f.ctxState = append(f.ctxState, struct {
+		err      error
+		deadline bool
+	}{ctx.Err(), hasDeadline})
+	if f.fail {
+		return errors.New("db down")
+	}
+	return nil
+}
+
+// last waits briefly for exactly one event and returns it.
+func (f *fakeRecorder) last(t *testing.T) usage.Event {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f.mu.Lock()
+		n := len(f.events)
+		f.mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.events) != 1 {
+		t.Fatalf("want exactly 1 usage event, got %d: %+v", len(f.events), f.events)
+	}
+	return f.events[0]
+}
+
+func (f *fakeRecorder) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.events)
+}
+
+func (f *fakeRecorder) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events, f.ctxState = nil, nil
 }
 
 func newHarness(t *testing.T, apiKey string, timeout time.Duration) *harness {
@@ -41,7 +118,7 @@ func newHarness(t *testing.T, apiKey string, timeout time.Duration) *harness {
 
 func newHarnessWithMock(t *testing.T, apiKey string, timeout time.Duration, opts mockprovider.Options) *harness {
 	t.Helper()
-	h := &harness{logs: &bytes.Buffer{}}
+	h := &harness{logs: &bytes.Buffer{}, rec: &fakeRecorder{}}
 	inner := mockprovider.New(opts).Handler()
 	h.mock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
@@ -54,14 +131,14 @@ func newHarnessWithMock(t *testing.T, apiKey string, timeout time.Duration, opts
 	t.Cleanup(h.mock.Close)
 
 	logger := slog.New(middleware.NewLogHandler(slog.NewJSONHandler(h.logs, nil)))
-	h.gw = httptest.NewServer(newGateway(t, h.mock.URL, apiKey, timeout, logger).Handler())
+	h.gw = httptest.NewServer(newGateway(t, h.mock.URL, apiKey, timeout, logger, h.rec).Handler())
 	t.Cleanup(h.gw.Close)
 	return h
 }
 
 // newGateway builds a gateway with one Anthropic provider at mockURL and
 // one model "gpt-test" (default_max_tokens 77).
-func newGateway(t *testing.T, mockURL, apiKey string, timeout time.Duration, logger *slog.Logger) *gateway.Gateway {
+func newGateway(t *testing.T, mockURL, apiKey string, timeout time.Duration, logger *slog.Logger, rec usage.Recorder) *gateway.Gateway {
 	t.Helper()
 	cfg, err := config.Parse([]byte(`
 providers:
@@ -78,7 +155,7 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw, err := gateway.New(cfg, map[string]provider.Provider{"mock": anthropic.New(mockURL, apiKey, timeout)}, logger)
+	gw, err := gateway.New(cfg, map[string]provider.Provider{"mock": anthropic.New(mockURL, apiKey, timeout)}, gateway.Deps{Keys: fakeAuth{}, Usage: rec}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +165,7 @@ models:
 // newGatewayFor serves a gateway pointed at an arbitrary upstream URL.
 func newGatewayFor(t *testing.T, upstreamURL string, timeout time.Duration) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(newGateway(t, upstreamURL, "k", timeout, slog.New(slog.DiscardHandler)).Handler())
+	srv := httptest.NewServer(newGateway(t, upstreamURL, "k", timeout, slog.New(slog.DiscardHandler), &fakeRecorder{}).Handler())
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -106,8 +183,11 @@ func newRawMock(t *testing.T, body string) *httptest.Server {
 
 // keyOnly satisfies the config's api_key_env lookup and nothing else.
 func keyOnly(k string) (string, bool) {
-	if k == "KEY" || k == "K" {
+	switch k {
+	case "KEY", "K":
 		return "env-key", true
+	case "LLMGW_DATABASE_URL":
+		return "postgres://unused", true
 	}
 	return "", false
 }
@@ -125,6 +205,7 @@ func (h *harness) post(t *testing.T, body string, hdrs map[string]string) (*http
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testKey)
 	for k, v := range hdrs {
 		req.Header.Set(k, v)
 	}
@@ -264,12 +345,14 @@ func TestDefaultMaxTokensApplied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw, err := gateway.New(cfg, map[string]provider.Provider{"m": anthropic.New(mock.URL, "k", time.Second)}, slog.New(slog.DiscardHandler))
+	gw, err := gateway.New(cfg, map[string]provider.Provider{"m": anthropic.New(mock.URL, "k", time.Second)}, gateway.Deps{Keys: fakeAuth{}, Usage: &fakeRecorder{}}, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	gw.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"x","messages":[{"role":"user","content":"hi"}]}`)))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"x","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	gw.Handler().ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
@@ -327,7 +410,9 @@ func TestUpstreamAuthFailureIsNot401(t *testing.T) {
 func TestUnknownRoute(t *testing.T) {
 	testutil.NoLeaks(t)
 	h := newHarness(t, "k", time.Second)
-	resp, err := http.Get(h.gw.URL + "/v1/models")
+	req, _ := http.NewRequest(http.MethodGet, h.gw.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	resp, err := h.gw.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,5 +420,57 @@ func TestUnknownRoute(t *testing.T) {
 	var e openai.ErrorBody
 	if err := json.NewDecoder(resp.Body).Decode(&e); err != nil || resp.StatusCode != 404 {
 		t.Fatalf("status %d err %v", resp.StatusCode, err)
+	}
+}
+
+func TestAuthRequired(t *testing.T) {
+	testutil.NoLeaks(t)
+	h := newHarness(t, "k", time.Second)
+	cases := []struct {
+		name   string
+		path   string
+		header string
+		want   int
+	}{
+		{"no key on chat", "/v1/chat/completions", "", 401},
+		{"bad key on chat", "/v1/chat/completions", "Bearer llmgw_wrong", 401},
+		{"no key on unknown v1 route", "/v1/whatever", "", 401},
+		{"healthz open", "/healthz", "", 200},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			method := http.MethodPost
+			if tc.path == "/healthz" {
+				method = http.MethodGet
+			}
+			req, _ := http.NewRequest(method, h.gw.URL+tc.path, strings.NewReader(okReq))
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
+			}
+			req.Header.Set(middleware.HeaderRequestID, "rid-auth")
+			resp, err := h.gw.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("status %d, want %d", resp.StatusCode, tc.want)
+			}
+			if resp.Header.Get(middleware.HeaderRequestID) != "rid-auth" {
+				t.Error("request id not echoed")
+			}
+			if tc.want == 401 {
+				var e openai.ErrorBody
+				if json.NewDecoder(resp.Body).Decode(&e) != nil || e.Error.Type != openai.ErrTypeAuthentication {
+					t.Errorf("error = %+v", e.Error)
+				}
+			}
+		})
+	}
+	if h.rec.count() != 0 {
+		t.Errorf("unauthenticated requests must not record usage, got %d", h.rec.count())
+	}
+	if bytes.Contains(h.logs.Bytes(), []byte(testKey)) {
+		t.Error("api key leaked into logs")
 	}
 }

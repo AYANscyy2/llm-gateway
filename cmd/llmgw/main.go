@@ -1,14 +1,21 @@
 // Command llmgw is an OpenAI-compatible LLM gateway.
+//
+//	llmgw                        serve (default)
+//	llmgw serve
+//	llmgw keys create --name X   create an API key; prints the plaintext once
 package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"llmgw/internal/config"
 	"llmgw/internal/gateway"
@@ -16,26 +23,65 @@ import (
 	"llmgw/internal/provider"
 	"llmgw/internal/provider/anthropic"
 	"llmgw/internal/server"
+	"llmgw/internal/store"
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "llmgw:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	logger := slog.New(middleware.NewJSONHandler(os.Stdout))
+func run(args []string) error {
+	cmd := "serve"
+	if len(args) > 0 {
+		cmd, args = args[0], args[1:]
+	}
+	switch cmd {
+	case "serve":
+		return serve()
+	case "keys":
+		return keys(args)
+	default:
+		return fmt.Errorf("unknown command %q (want serve | keys)", cmd)
+	}
+}
 
+func loadConfig() (*config.Config, error) {
 	path := os.Getenv("LLMGW_CONFIG")
 	if path == "" {
 		path = "config.yaml"
 	}
-	cfg, err := config.Load(path, os.LookupEnv)
+	return config.Load(path, os.LookupEnv)
+}
+
+func openStore(ctx context.Context, cfg *config.Config) (*store.Store, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, cfg.Server.DatabaseURL, cfg.Server.DBMaxConns)
+	if err != nil {
+		return nil, err
+	}
+	if err := st.Migrate(ctx); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+func serve() error {
+	logger := slog.New(middleware.NewJSONHandler(os.Stdout))
+	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
+
+	st, err := openStore(context.Background(), cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
 
 	providers := make(map[string]provider.Provider, len(cfg.Providers))
 	for name, p := range cfg.Providers {
@@ -48,7 +94,7 @@ func run() error {
 			return fmt.Errorf("provider %q: no adapter for type %q", name, p.Type)
 		}
 	}
-	gw, err := gateway.New(cfg, providers, logger)
+	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st}, logger)
 	if err != nil {
 		return err
 	}
@@ -64,4 +110,38 @@ func run() error {
 	defer stop()
 
 	return server.Run(ctx, ln, cfg.Server.DrainTimeout, gw.Handler(), logger)
+}
+
+func keys(args []string) error {
+	if len(args) == 0 || args[0] != "create" {
+		return errors.New("usage: llmgw keys create --name NAME")
+	}
+	fs := flag.NewFlagSet("keys create", flag.ContinueOnError)
+	name := fs.String("name", "", "human-readable key name")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *name == "" {
+		return errors.New("--name is required")
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	st, err := openStore(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	plaintext, key, err := st.CreateKey(ctx, *name)
+	if err != nil {
+		return err
+	}
+	// Plaintext goes to stdout alone so scripts can capture it; the
+	// metadata goes to stderr.
+	fmt.Fprintf(os.Stderr, "created key id=%d name=%q prefix=%s (shown once)\n", key.ID, key.Name, key.Prefix)
+	fmt.Println(plaintext)
+	return nil
 }

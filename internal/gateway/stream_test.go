@@ -65,6 +65,7 @@ func consume(ctx context.Context, t *testing.T, client *http.Client, url, body s
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testKey)
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {

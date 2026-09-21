@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# One real request through the composed stack. Exits non-zero on any
-# deviation from the OpenAI response shape.
+# End-to-end check against the composed stack: creates an API key, does one
+# non-streaming and one streaming request, verifies auth is enforced and a
+# usage row landed in Postgres.
 set -euo pipefail
 
 GW="${GW:-http://localhost:8080}"
+COMPOSE="${COMPOSE:-docker compose}"
 
 for _ in $(seq 1 30); do
   if curl -fsS "$GW/healthz" >/dev/null 2>&1; then break; fi
@@ -11,9 +13,20 @@ for _ in $(seq 1 30); do
 done
 curl -fsS "$GW/healthz" >/dev/null || { echo "gateway not healthy at $GW"; exit 1; }
 
+KEY=$($COMPOSE exec -T gateway /app keys create --name smoke 2>/dev/null)
+[[ "$KEY" == llmgw_* ]] || { echo "FAIL: key creation returned '$KEY'"; exit 1; }
+AUTH="Authorization: Bearer $KEY"
+
 hdrs=$(mktemp); body=$(mktemp); trap 'rm -f "$hdrs" "$body"' EXIT
+
+# --- auth enforced ---
+status=$(curl -sS -o "$body" -w '%{http_code}' -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"x"}]}' "$GW/v1/chat/completions")
+[ "$status" = "401" ] && grep -q '"type":"authentication_error"' "$body" || { echo "FAIL: expected 401 without key: $status $(cat "$body")"; exit 1; }
+
+# --- non-streaming ---
 status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' \
-  -H 'Content-Type: application/json' \
+  -H 'Content-Type: application/json' -H "$AUTH" \
   -H 'X-Request-ID: smoke-1' \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hello"}],"max_tokens":16}' \
   "$GW/v1/chat/completions")
@@ -27,14 +40,14 @@ grep -q '"object":"chat.completion"' "$body" || { echo "FAIL: not a chat.complet
 grep -q '"total_tokens":' "$body" || { echo "FAIL: usage missing"; exit 1; }
 grep -q '"finish_reason":"stop"' "$body" || { echo "FAIL: finish_reason"; exit 1; }
 
-status=$(curl -sS -o "$body" -w '%{http_code}' -H 'Content-Type: application/json' \
+status=$(curl -sS -o "$body" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
   -d '{"model":"nope","messages":[{"role":"user","content":"x"}]}' "$GW/v1/chat/completions")
 [ "$status" = "404" ] && grep -q '"type":"not_found_error"' "$body" || { echo "FAIL: unknown model should be 404: $status $(cat "$body")"; exit 1; }
 
-# Streaming: -N disables curl's buffering so we see chunks as they arrive.
+# --- streaming: -N disables curl's buffering so we see chunks as they arrive ---
 : > "$body"
 status=$(curl -sS -N -o "$body" -D "$hdrs" -w '%{http_code}' \
-  -H 'Content-Type: application/json' \
+  -H 'Content-Type: application/json' -H "$AUTH" -H 'X-Request-ID: smoke-2' \
   -d '{"model":"gpt-4o-mini","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hello"}],"max_tokens":16}' \
   "$GW/v1/chat/completions")
 echo "stream status: $status"
@@ -46,5 +59,13 @@ grep -q '"role":"assistant"' "$body" || { echo "FAIL: no role chunk"; exit 1; }
 grep -q '"finish_reason":"stop"' "$body" || { echo "FAIL: no finish_reason"; exit 1; }
 grep -q '"total_tokens":' "$body" || { echo "FAIL: no usage chunk"; exit 1; }
 tail -c 20 "$body" | grep -q '\[DONE\]' || { echo "FAIL: no [DONE] at end"; exit 1; }
+
+# --- usage rows persisted (recorded after the response; allow a moment) ---
+sleep 1
+rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+  "SELECT count(*) FROM usage_events WHERE request_id IN ('smoke-1','smoke-2') AND status='completed' AND usage_source='provider'")
+[ "$rows" = "2" ] || { echo "FAIL: expected 2 completed usage rows, got '$rows'"; exit 1; }
+$COMPOSE exec -T postgres psql -U llmgw -d llmgw -c \
+  "SELECT request_id, stream, status, prompt_tokens, completion_tokens, usage_source, latency_ms, ttft_ms FROM usage_events WHERE request_id LIKE 'smoke-%' ORDER BY id"
 
 echo "SMOKE OK"

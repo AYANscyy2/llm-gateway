@@ -13,10 +13,12 @@ import (
 	"net/http"
 	"time"
 
+	"llmgw/internal/auth"
 	"llmgw/internal/config"
 	"llmgw/internal/middleware"
 	"llmgw/internal/openai"
 	"llmgw/internal/provider"
+	"llmgw/internal/usage"
 )
 
 const maxBodyBytes = 4 << 20
@@ -24,13 +26,22 @@ const maxBodyBytes = 4 << 20
 // Route is one resolved model: which provider and what to call it upstream.
 type Route struct {
 	Provider         provider.Provider
+	ProviderName     string
 	UpstreamModel    string
 	DefaultMaxTokens int
+}
+
+// Deps are the persistence-backed collaborators. Both are interfaces so
+// tests run without a database.
+type Deps struct {
+	Keys  auth.Authenticator
+	Usage usage.Recorder
 }
 
 // Gateway holds the routing table and shared dependencies.
 type Gateway struct {
 	routes       map[string]Route
+	deps         Deps
 	logger       *slog.Logger
 	writeTimeout time.Duration
 }
@@ -38,16 +49,19 @@ type Gateway struct {
 // New builds the gateway from validated config plus a provider instance per
 // configured provider name. It fails if a model references a provider the
 // caller didn't supply; config validation should have caught this already.
-func New(cfg *config.Config, providers map[string]provider.Provider, logger *slog.Logger) (*Gateway, error) {
+func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, logger *slog.Logger) (*Gateway, error) {
+	if deps.Keys == nil || deps.Usage == nil {
+		return nil, errors.New("gateway: Deps.Keys and Deps.Usage are required")
+	}
 	routes := make(map[string]Route, len(cfg.Models))
 	for name, m := range cfg.Models {
 		p, ok := providers[m.Provider]
 		if !ok {
 			return nil, fmt.Errorf("gateway: model %q: no provider instance for %q", name, m.Provider)
 		}
-		routes[name] = Route{Provider: p, UpstreamModel: m.UpstreamModel, DefaultMaxTokens: m.DefaultMaxTokens}
+		routes[name] = Route{Provider: p, ProviderName: m.Provider, UpstreamModel: m.UpstreamModel, DefaultMaxTokens: m.DefaultMaxTokens}
 	}
-	return &Gateway{routes: routes, logger: logger, writeTimeout: cfg.Server.WriteTimeout}, nil
+	return &Gateway{routes: routes, deps: deps, logger: logger, writeTimeout: cfg.Server.WriteTimeout}, nil
 }
 
 // Handler returns the fully wired http.Handler including middleware.
@@ -56,16 +70,22 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("POST /v1/chat/completions", g.chatCompletions)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	notFound := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		openai.WriteError(w, http.StatusNotFound, openai.ErrTypeInvalidRequest,
 			fmt.Sprintf("unknown route %s %s", r.Method, r.URL.Path), "", "")
 	})
+	// Everything under /v1/ is authenticated; /healthz is not.
+	api := http.NewServeMux()
+	api.HandleFunc("POST /v1/chat/completions", g.chatCompletions)
+	api.Handle("/", notFound)
+	mux.Handle("/v1/", auth.Middleware(g.deps.Keys, g.logger, api))
+	mux.Handle("/", notFound)
 	return middleware.RequestID(middleware.AccessLog(g.logger, mux))
 }
 
 func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	start := time.Now()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		openai.WriteError(w, http.StatusBadRequest, openai.ErrTypeInvalidRequest, "could not read request body: "+err.Error(), "", "")
@@ -90,20 +110,75 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		d := route.DefaultMaxTokens
 		req.MaxTokens = &d
 	}
+	ev := g.newEvent(ctx, route, req)
 	if req.Stream {
-		g.streamCompletion(ctx, w, route, req)
+		g.streamCompletion(ctx, w, route, req, start, ev)
 		return
 	}
 
 	resp, err := route.Provider.ChatCompletion(ctx, route.UpstreamModel, req)
 	if err != nil {
 		g.writeProviderError(ctx, w, err)
+		g.recordFailure(ctx, ev, err, start)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		g.logger.WarnContext(ctx, "write response", slog.String("err", err.Error()))
+	}
+	ev.Status = usage.StatusCompleted
+	ev.Source = usage.SourceProvider
+	ev.PromptTokens, ev.CompletionTokens = resp.Usage.PromptTokens, resp.Usage.CompletionTokens
+	if len(resp.Choices) > 0 {
+		ev.FinishReason = resp.Choices[0].FinishReason
+	}
+	ev.LatencyMS = int(time.Since(start).Milliseconds())
+	g.record(ctx, ev)
+}
+
+// newEvent seeds the usage row with what's known before calling upstream.
+func (g *Gateway) newEvent(ctx context.Context, route Route, req *openai.ChatRequest) usage.Event {
+	ev := usage.Event{
+		RequestID:     middleware.RequestIDFrom(ctx),
+		Model:         req.Model,
+		UpstreamModel: route.UpstreamModel,
+		Provider:      route.ProviderName,
+		Stream:        req.Stream,
+	}
+	if k, ok := auth.KeyFrom(ctx); ok {
+		ev.APIKeyID = k.ID
+	}
+	return ev
+}
+
+// recordFailure writes the row for a request that reached upstream and
+// failed. Requests rejected before upstream (unsupported params) leave no
+// row: nothing was consumed.
+func (g *Gateway) recordFailure(ctx context.Context, ev usage.Event, err error, start time.Time) {
+	var unsupported *provider.UnsupportedParamError
+	if errors.As(err, &unsupported) {
+		return
+	}
+	ev.Status = usage.StatusError
+	if errors.Is(err, context.Canceled) {
+		ev.Status = usage.StatusCancelled
+	}
+	ev.Source = usage.SourceEstimated
+	ev.LatencyMS = int(time.Since(start).Milliseconds())
+	g.record(ctx, ev)
+}
+
+// record persists ev on a context that survives client disconnect: the
+// response is already sent, and a cancelled request still consumed tokens.
+// context.WithoutCancel keeps the request's values (request_id for the
+// log line) but detaches from its cancellation. Failures are logged and
+// never affect the response, which is already on the wire.
+func (g *Gateway) record(ctx context.Context, ev usage.Event) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := g.deps.Usage.RecordUsage(rctx, ev); err != nil {
+		g.logger.ErrorContext(ctx, "record usage", slog.String("err", err.Error()))
 	}
 }
 

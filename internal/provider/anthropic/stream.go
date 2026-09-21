@@ -88,13 +88,12 @@ type stream struct {
 	idleFired    atomic.Bool
 	now          func() time.Time
 
-	id           string
-	created      int64
-	inputTokens  int
-	outputTokens int
-	pending      []*openai.ChatChunk
-	done         bool
-	closed       bool
+	id      string
+	created int64
+	usage   provider.UsageReport
+	pending []*openai.ChatChunk
+	done    bool
+	closed  bool
 }
 
 // armIdle (re)starts the between-events timer. If it fires, the context is
@@ -176,8 +175,8 @@ func (s *stream) translate(ev sse.Event) (*openai.ChatChunk, error) {
 		}
 		s.id = "chatcmpl-" + strings.TrimPrefix(e.Message.ID, "msg_")
 		s.created = s.now().Unix()
-		s.inputTokens = e.Message.Usage.InputTokens
-		s.outputTokens = e.Message.Usage.OutputTokens
+		s.usage.PromptTokens = e.Message.Usage.InputTokens
+		s.usage.PromptReported = true
 		empty := ""
 		return s.chunk(openai.ChunkChoice{Delta: openai.ChunkDelta{Role: "assistant", Content: &empty}}), nil
 
@@ -190,7 +189,8 @@ func (s *stream) translate(ev sse.Event) (*openai.ChatChunk, error) {
 
 	case "message_delta":
 		if e.Usage != nil {
-			s.outputTokens = e.Usage.OutputTokens
+			s.usage.CompletionTokens = e.Usage.OutputTokens
+			s.usage.CompletionReported = true
 		}
 		reason := "stop"
 		if e.Delta != nil {
@@ -202,9 +202,9 @@ func (s *stream) translate(ev sse.Event) (*openai.ChatChunk, error) {
 				ID: s.id, Object: "chat.completion.chunk", Created: s.created, Model: s.model,
 				Choices: []openai.ChunkChoice{},
 				Usage: &openai.Usage{
-					PromptTokens:     s.inputTokens,
-					CompletionTokens: s.outputTokens,
-					TotalTokens:      s.inputTokens + s.outputTokens,
+					PromptTokens:     s.usage.PromptTokens,
+					CompletionTokens: s.usage.CompletionTokens,
+					TotalTokens:      s.usage.PromptTokens + s.usage.CompletionTokens,
 				},
 			})
 		}
@@ -234,6 +234,8 @@ func (s *stream) chunk(choice openai.ChunkChoice) *openai.ChatChunk {
 		Choices: []openai.ChunkChoice{choice},
 	}
 }
+
+func (s *stream) Usage() provider.UsageReport { return s.usage }
 
 // Close cancels the upstream context and closes the body. Cancelling first
 // means a body blocked in Read wakes up instead of Close waiting on it.

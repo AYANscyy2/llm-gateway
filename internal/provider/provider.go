@@ -31,7 +31,19 @@ type StreamProvider interface {
 // called exactly once; it is safe to call after an error.
 type Stream interface {
 	Next() (*openai.ChatChunk, error)
+	// Usage reports what the upstream has said so far about token counts.
+	// Valid after any error or EOF; the Reported flags say whether each
+	// number came from the provider or is still unknown (zero).
+	Usage() UsageReport
 	Close() error
+}
+
+// UsageReport is a stream's token accounting as reported by the upstream.
+type UsageReport struct {
+	PromptTokens       int
+	CompletionTokens   int
+	PromptReported     bool
+	CompletionReported bool
 }
 
 // StreamError is an error event the upstream sent mid-stream, after its

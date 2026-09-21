@@ -148,3 +148,67 @@ caps the maximum stream length.
 
 **Consequences.** Non-streaming responses inherit no write deadline;
 they're a single small write and the drain timeout bounds them.
+
+## 9. Usage rows are written synchronously, after the response, on a detached context (Phase 3)
+
+**Context.** Every request that reached a provider must leave one
+`usage_events` row, including streams the client abandoned and requests
+in flight during shutdown.
+
+**Decision.** The handler writes the row after the last byte of the
+response (JSON body or `[DONE]`/error event) using
+`context.WithoutCancel(r.Context())` plus a 5s timeout. Still being inside
+the handler means `server.Run`'s drain covers the write. `WithoutCancel`
+keeps the request's values (request_id in the log line) but not its
+cancellation, so a client disconnect can't abort its own accounting.
+Recorder errors are logged, never surfaced: the response is already gone.
+
+**Rejected.** A background writer goroutine with batching. Cheaper per
+row, but it needs a flush-on-shutdown path, loses rows on a crash, and
+would be the process's first long-lived goroutine. The client-visible cost
+of the sync write is zero; revisit only if Phase 7 shows the DB write
+limiting concurrency.
+
+**Consequences.** Rows are written once, at the end; no "started" row.
+Requests rejected before upstream (400/404) leave no row.
+
+## 10. Stream token accounting: provider numbers, else a flagged estimate (Phase 3)
+
+**Context.** Anthropic reports input tokens in `message_start` and output
+tokens in `message_delta`. A stream cut before `message_delta` has no
+output count.
+
+**Decision.** `provider.Stream.Usage()` returns counts plus `*Reported`
+flags. Completed streams store both provider numbers with
+`usage_source = 'provider'`. If completion tokens weren't reported, the
+gateway stores `ceil(bytes_delivered / 4)` with `usage_source =
+'estimated'`; the same flag applies if the prompt count is missing.
+Non-stream upstream errors store zeros, flagged estimated.
+
+**Rejected.** A tokenizer dependency for accurate estimates. It's another
+dep, it's model-specific, and the flag is what matters: billing code can
+treat estimated rows differently. Revisit if estimated rows are ever a
+meaningful share.
+
+**Consequences.** `usage_events.usage_source` is the honesty bit for
+everything downstream (rate limiting reconciliation in Phase 4, reports).
+
+## 11. API keys: SHA-256 hashed, one indexed lookup per request (Phase 3)
+
+**Context.** Keys must never be stored or logged in plaintext; revocation
+should take effect immediately.
+
+**Decision.** Keys are `llmgw_` + 32 random bytes (base64url). Stored:
+`key_hash` (SHA-256 hex, unique index), `key_prefix` (12 chars, for
+humans), `revoked_at`. Auth is one `SELECT ... WHERE key_hash = $1 AND
+revoked_at IS NULL` per request. Unknown and revoked keys get the same
+401; a lookup failure is a 500 (`auth_unavailable`), because telling the
+client its key is invalid when the DB is down would be a lie. SHA-256
+without salt is fine here: keys are 256 bits of entropy, not passwords.
+
+**Rejected.** An in-process key cache. It saves ~one indexed query per
+request at the cost of revocation lag. Phase 7 measures the query cost;
+a TTL cache is the obvious lever if it shows up.
+
+**Consequences.** `llmgw keys create --name X` is the only way to mint a
+key; the plaintext is printed once to stdout.

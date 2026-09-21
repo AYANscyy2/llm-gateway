@@ -109,3 +109,9 @@ handler goroutine, no producer goroutine. Commit point = SSE headers
 written; before → JSON error, after → error event without `[DONE]`. No
 `WriteTimeout`; rolling per-write deadline via `ResponseController`.
 Details: docs/DECISIONS.md #6–#8.
+
+### Phase 3 (approved 2026-09-21)
+`internal/{store,auth,usage}`; `llmgw keys create`. Usage row written sync
+after the response on `context.WithoutCancel`; provider token counts, else
+`usage_source='estimated'`. Keys SHA-256 hashed, one lookup per request, no
+cache. Store tests need `LLMGW_TEST_DATABASE_URL`. Details: DECISIONS #9–#11.

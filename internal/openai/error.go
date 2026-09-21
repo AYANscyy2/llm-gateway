@@ -12,6 +12,7 @@ const (
 	ErrTypeRateLimit      = "rate_limit_error"
 	ErrTypeAPI            = "api_error"
 	ErrTypeTimeout        = "timeout_error"
+	ErrTypeAuthentication = "authentication_error"
 )
 
 // ErrorBody is the OpenAI error envelope: {"error": {...}}.
