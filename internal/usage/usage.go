@@ -1,0 +1,57 @@
+// Package usage defines the per-request accounting record and the interface
+// the gateway writes it through. The store implements Recorder; tests use
+// fakes.
+package usage
+
+import "context"
+
+// Status is the outcome of a request from the client's point of view.
+type Status string
+
+const (
+	StatusCompleted Status = "completed"
+	StatusError     Status = "error"
+	StatusCancelled Status = "cancelled"
+)
+
+// Source says where the token counts came from.
+type Source string
+
+const (
+	SourceProvider  Source = "provider"
+	SourceEstimated Source = "estimated"
+)
+
+// Event is one usage row.
+type Event struct {
+	RequestID        string
+	APIKeyID         int64
+	Model            string
+	UpstreamModel    string
+	Provider         string
+	Stream           bool
+	Status           Status
+	FinishReason     string
+	PromptTokens     int
+	CompletionTokens int
+	Source           Source
+	LatencyMS        int
+	TTFTMS           *int
+}
+
+// Recorder persists events.
+type Recorder interface {
+	RecordUsage(ctx context.Context, ev Event) error
+}
+
+// Estimate approximates tokens from text when the provider reported none:
+// ~4 characters per token, rounded up. It exists only so a cut-off stream
+// is billed *something*, and every use is flagged SourceEstimated.
+func Estimate(text string) int {
+	return EstimateBytes(len(text))
+}
+
+// EstimateBytes is Estimate for callers that only kept a byte count.
+func EstimateBytes(n int) int {
+	return (n + 3) / 4
+}

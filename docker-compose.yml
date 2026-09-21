@@ -1,4 +1,19 @@
 services:
+  postgres:
+    # Phase 6 switches this to pgvector/pgvector:pg16 when the extension is needed.
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: llmgw
+      POSTGRES_PASSWORD: llmgw
+      POSTGRES_DB: llmgw
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmgw -d llmgw"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
   mockprovider:
     build:
       context: .
@@ -24,12 +39,15 @@ services:
       LLMGW_CONFIG: /etc/llmgw/config.yaml
       LLMGW_DRAIN_TIMEOUT: 10s
       LLMGW_WRITE_TIMEOUT: 30s
+      LLMGW_DATABASE_URL: postgres://llmgw:llmgw@postgres:5432/llmgw?sslmode=disable
       ANTHROPIC_API_KEY: mock-key
     volumes:
       - ./config.yaml:/etc/llmgw/config.yaml:ro
     ports:
       - "8080:8080"
     depends_on:
+      postgres:
+        condition: service_healthy
       mockprovider:
         condition: service_healthy
     healthcheck:
@@ -38,3 +56,6 @@ services:
       timeout: 2s
       retries: 15
     stop_grace_period: 15s
+
+volumes:
+  pgdata:

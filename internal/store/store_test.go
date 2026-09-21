@@ -1,0 +1,169 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"llmgw/internal/usage"
+)
+
+// testStore connects to LLMGW_TEST_DATABASE_URL, resets the schema, and
+// migrates. Tests are skipped (visibly) when the variable is unset.
+func testStore(t *testing.T) *Store {
+	t.Helper()
+	url := os.Getenv("LLMGW_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("LLMGW_TEST_DATABASE_URL not set; skipping store integration tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := Open(ctx, url, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	if _, err := s.pool.Exec(ctx, `DROP TABLE IF EXISTS usage_events, api_keys, schema_migrations`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestOpenBadURL(t *testing.T) {
+	if os.Getenv("LLMGW_TEST_DATABASE_URL") == "" {
+		t.Skip("LLMGW_TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := Open(ctx, "postgres://nobody:x@127.0.0.1:1/nope", 1); err == nil {
+		t.Fatal("expected connection error")
+	}
+}
+
+func TestMigrateIdempotentAndConcurrent(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- s.Migrate(ctx)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("concurrent migrate: %v", err)
+		}
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("schema_migrations rows = %d, err %v", n, err)
+	}
+}
+
+func TestKeys(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+
+	plain, k, err := s.CreateKey(ctx, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(plain, KeyPrefix) || len(plain) < 40 {
+		t.Errorf("plaintext %q looks wrong", plain)
+	}
+	if k.ID == 0 || k.Name != "test" || !strings.HasPrefix(plain, k.Prefix) {
+		t.Errorf("key = %+v", k)
+	}
+
+	var stored string
+	if err := s.pool.QueryRow(ctx, `SELECT key_hash FROM api_keys WHERE id = $1`, k.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored == plain || stored != HashKey(plain) {
+		t.Errorf("stored hash %q is not sha256(plaintext)", stored)
+	}
+
+	got, err := s.LookupKey(ctx, plain)
+	if err != nil || got.ID != k.ID {
+		t.Fatalf("lookup = %+v, %v", got, err)
+	}
+	if _, err := s.LookupKey(ctx, plain+"x"); !errors.Is(err, ErrKeyNotFound) {
+		t.Errorf("wrong key err = %v", err)
+	}
+	if err := s.RevokeKey(ctx, k.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LookupKey(ctx, plain); !errors.Is(err, ErrKeyNotFound) {
+		t.Errorf("revoked key err = %v", err)
+	}
+}
+
+func TestRecordUsage(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	_, k, err := s.CreateKey(ctx, "u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttft := 42
+	ev := usage.Event{
+		RequestID: "rid", APIKeyID: k.ID, Model: "gpt-test", UpstreamModel: "claude", Provider: "mock",
+		Stream: true, Status: usage.StatusCompleted, FinishReason: "stop",
+		PromptTokens: 5, CompletionTokens: 7, Source: usage.SourceProvider, LatencyMS: 123, TTFTMS: &ttft,
+	}
+	if err := s.RecordUsage(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	// Without finish reason / ttft (error case) the nullable columns are NULL.
+	if err := s.RecordUsage(ctx, usage.Event{
+		RequestID: "rid2", APIKeyID: k.ID, Model: "m", UpstreamModel: "u", Provider: "p",
+		Status: usage.StatusError, Source: usage.SourceEstimated, LatencyMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var got usage.Event
+	var finish *string
+	var status, source string
+	err = s.pool.QueryRow(ctx, `SELECT request_id, api_key_id, model, upstream_model, provider, stream, status, finish_reason,
+		prompt_tokens, completion_tokens, usage_source, latency_ms, ttft_ms FROM usage_events WHERE request_id = 'rid'`).
+		Scan(&got.RequestID, &got.APIKeyID, &got.Model, &got.UpstreamModel, &got.Provider, &got.Stream, &status, &finish,
+			&got.PromptTokens, &got.CompletionTokens, &source, &got.LatencyMS, &got.TTFTMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Status, got.Source, got.FinishReason = usage.Status(status), usage.Source(source), *finish
+	if *got.TTFTMS != ttft {
+		t.Errorf("ttft = %v", got.TTFTMS)
+	}
+	got.TTFTMS = ev.TTFTMS
+	if got != ev {
+		t.Errorf("round trip\n got %+v\nwant %+v", got, ev)
+	}
+	var nullFinish *string
+	var nullTTFT *int
+	if err := s.pool.QueryRow(ctx, `SELECT finish_reason, ttft_ms FROM usage_events WHERE request_id = 'rid2'`).Scan(&nullFinish, &nullTTFT); err != nil {
+		t.Fatal(err)
+	}
+	if nullFinish != nil || nullTTFT != nil {
+		t.Errorf("expected NULLs, got %v %v", nullFinish, nullTTFT)
+	}
+	if err := s.RecordUsage(ctx, usage.Event{RequestID: "bad", APIKeyID: k.ID, Status: "weird", Source: usage.SourceProvider}); err == nil {
+		t.Error("CHECK constraint should reject unknown status")
+	}
+}

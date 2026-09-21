@@ -34,6 +34,7 @@ func TestParseValid(t *testing.T) {
 		"MOCK_KEY":            "secret",
 		"LLMGW_ADDR":          ":9999",
 		"LLMGW_DRAIN_TIMEOUT": "3s",
+		"LLMGW_DATABASE_URL":  "postgres://x",
 	}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -50,7 +51,7 @@ func TestParseValid(t *testing.T) {
 	if got := cfg.Models["big"].DefaultMaxTokens; got != 4096 {
 		t.Errorf("DefaultMaxTokens explicit = %d, want 4096", got)
 	}
-	if cfg.Server.Addr != ":9999" || cfg.Server.DrainTimeout != 3*time.Second {
+	if cfg.Server.Addr != ":9999" || cfg.Server.DrainTimeout != 3*time.Second || cfg.Server.DatabaseURL != "postgres://x" {
 		t.Errorf("Server = %+v", cfg.Server)
 	}
 }
@@ -65,50 +66,56 @@ func TestParseErrors(t *testing.T) {
 		{
 			name: "duplicate provider",
 			yaml: strings.Replace(validYAML, "providers:\n", "providers:\n  - name: mock\n    type: anthropic\n    base_url: http://x\n    api_key_env: MOCK_KEY\n", 1),
-			env:  map[string]string{"MOCK_KEY": "k"},
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: `provider "mock": duplicate name`,
 		},
 		{
 			name: "model references missing provider",
 			yaml: strings.Replace(validYAML, "provider: mock\n    upstream_model: claude-big", "provider: nope\n    upstream_model: claude-big", 1),
-			env:  map[string]string{"MOCK_KEY": "k"},
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: `model "big": provider "nope" is not defined`,
 		},
 		{
 			name: "bad base_url",
 			yaml: strings.Replace(validYAML, "http://localhost:9090", "localhost:9090", 1),
-			env:  map[string]string{"MOCK_KEY": "k"},
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: "base_url",
 		},
 		{
 			name: "missing api key env",
 			yaml: validYAML,
-			env:  map[string]string{},
+			env:  map[string]string{"LLMGW_DATABASE_URL": "postgres://x"},
 			want: "environment variable MOCK_KEY is not set",
 		},
 		{
 			name: "unknown provider type",
 			yaml: strings.Replace(validYAML, "type: anthropic", "type: cohere", 1),
-			env:  map[string]string{"MOCK_KEY": "k"},
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: `unknown type "cohere"`,
 		},
 		{
 			name: "no models",
 			yaml: validYAML[:strings.Index(validYAML, "models:")],
-			env:  map[string]string{"MOCK_KEY": "k"},
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: "at least one model is required",
 		},
 		{
 			name: "unknown yaml field",
 			yaml: strings.Replace(validYAML, "request_timeout: 5s", "timeout: 5s", 1),
-			env:  map[string]string{"MOCK_KEY": "k"},
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: "field timeout not found",
 		},
 		{
 			name: "bad drain timeout",
 			yaml: validYAML,
-			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DRAIN_TIMEOUT": "soon"},
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DRAIN_TIMEOUT": "soon", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: "LLMGW_DRAIN_TIMEOUT",
+		},
+		{
+			name: "missing database url",
+			yaml: validYAML,
+			env:  map[string]string{"MOCK_KEY": "k"},
+			want: "LLMGW_DATABASE_URL is required",
 		},
 	}
 	for _, tc := range cases {

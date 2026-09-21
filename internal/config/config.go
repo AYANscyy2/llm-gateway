@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -64,6 +65,8 @@ type Server struct {
 	// WriteTimeout bounds a single response write (one SSE event or one
 	// JSON body), not the whole response. See sse.Writer.
 	WriteTimeout time.Duration
+	DatabaseURL  string
+	DBMaxConns   int32
 }
 
 // Config is the fully validated configuration.
@@ -199,6 +202,18 @@ func serverFromEnv(lookupEnv func(string) (string, bool)) (Server, error) {
 	s := Server{Addr: defaultAddr, DrainTimeout: defaultDrainTimeout, WriteTimeout: defaultWriteTimeout}
 	if v, ok := lookupEnv("LLMGW_ADDR"); ok && v != "" {
 		s.Addr = v
+	}
+	if v, ok := lookupEnv("LLMGW_DATABASE_URL"); ok && v != "" {
+		s.DatabaseURL = v
+	} else {
+		return s, errors.New("LLMGW_DATABASE_URL is required")
+	}
+	if v, ok := lookupEnv("LLMGW_DB_MAX_CONNS"); ok && v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return s, fmt.Errorf("LLMGW_DB_MAX_CONNS %q must be a positive integer", v)
+		}
+		s.DBMaxConns = int32(n)
 	}
 	for _, d := range []struct {
 		env string
