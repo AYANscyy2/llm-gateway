@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -17,6 +18,19 @@ type ctxHandler struct {
 // NewLogHandler returns a handler that stamps request_id onto each record.
 func NewLogHandler(inner slog.Handler) slog.Handler {
 	return ctxHandler{Handler: inner}
+}
+
+// NewJSONHandler is the gateway's standard JSON handler: durations are
+// rendered as strings ("1.2ms") instead of nanosecond integers.
+func NewJSONHandler(w io.Writer) slog.Handler {
+	return NewLogHandler(slog.NewJSONHandler(w, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Value.Kind() == slog.KindDuration {
+				return slog.String(a.Key, a.Value.Duration().String())
+			}
+			return a
+		},
+	}))
 }
 
 func (h ctxHandler) Handle(ctx context.Context, r slog.Record) error {

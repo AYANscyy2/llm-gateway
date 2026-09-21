@@ -12,11 +12,12 @@ import (
 	"syscall"
 	"time"
 
+	"llmgw/internal/middleware"
 	"llmgw/internal/mockprovider"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger := slog.New(middleware.NewJSONHandler(os.Stdout))
 	addr := os.Getenv("MOCK_ADDR")
 	if addr == "" {
 		addr = ":9090"

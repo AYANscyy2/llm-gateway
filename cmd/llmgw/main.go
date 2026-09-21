@@ -26,7 +26,7 @@ func main() {
 }
 
 func run() error {
-	logger := slog.New(middleware.NewLogHandler(slog.NewJSONHandler(os.Stdout, nil)))
+	logger := slog.New(middleware.NewJSONHandler(os.Stdout))
 
 	path := os.Getenv("LLMGW_CONFIG")
 	if path == "" {

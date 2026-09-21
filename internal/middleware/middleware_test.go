@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -51,7 +52,7 @@ func TestRequestID(t *testing.T) {
 
 func TestAccessLogCarriesRequestID(t *testing.T) {
 	var buf bytes.Buffer
-	logger := slog.New(NewLogHandler(slog.NewJSONHandler(&buf, nil)))
+	logger := slog.New(NewJSONHandler(&buf))
 
 	h := RequestID(AccessLog(logger, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		logger.InfoContext(r.Context(), "inside handler")
@@ -78,5 +79,8 @@ func TestAccessLogCarriesRequestID(t *testing.T) {
 	_ = json.Unmarshal(lines[1], &access)
 	if access["status"] != float64(http.StatusTeapot) || access["method"] != "POST" {
 		t.Errorf("access line = %s", lines[1])
+	}
+	if d, ok := access["duration"].(string); !ok || !strings.HasSuffix(d, "s") {
+		t.Errorf("duration should be a string like \"12µs\", got %v", access["duration"])
 	}
 }
