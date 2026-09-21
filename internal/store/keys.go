@@ -26,6 +26,13 @@ type Key struct {
 	Name      string
 	Prefix    string
 	CreatedAt time.Time
+	KeyLimits
+}
+
+// KeyLimits are a key's own rate limits; nil means the config default.
+type KeyLimits struct {
+	RPM *int
+	TPM *int
 }
 
 // HashKey is the one-way transform applied before any storage or lookup.
@@ -36,17 +43,17 @@ func HashKey(plaintext string) string {
 
 // CreateKey generates a new key, stores its hash, and returns the plaintext
 // exactly once.
-func (s *Store) CreateKey(ctx context.Context, name string) (plaintext string, key Key, err error) {
+func (s *Store) CreateKey(ctx context.Context, name string, limits KeyLimits) (plaintext string, key Key, err error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", Key{}, fmt.Errorf("store: generate key: %w", err)
 	}
 	plaintext = KeyPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
 	prefix := plaintext[:len(KeyPrefix)+6]
-	key = Key{Name: name, Prefix: prefix}
+	key = Key{Name: name, Prefix: prefix, KeyLimits: limits}
 	err = s.pool.QueryRow(ctx,
-		`INSERT INTO api_keys (name, key_hash, key_prefix) VALUES ($1, $2, $3) RETURNING id, created_at`,
-		name, HashKey(plaintext), prefix,
+		`INSERT INTO api_keys (name, key_hash, key_prefix, rpm_limit, tpm_limit) VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
+		name, HashKey(plaintext), prefix, limits.RPM, limits.TPM,
 	).Scan(&key.ID, &key.CreatedAt)
 	if err != nil {
 		return "", Key{}, fmt.Errorf("store: insert key: %w", err)
@@ -55,12 +62,13 @@ func (s *Store) CreateKey(ctx context.Context, name string) (plaintext string, k
 }
 
 // LookupKey resolves a plaintext key to its record, or ErrKeyNotFound.
+// Limits ride along, so a change to them is seen by the very next request.
 func (s *Store) LookupKey(ctx context.Context, plaintext string) (Key, error) {
 	var k Key
 	err := s.pool.QueryRow(ctx,
-		`SELECT id, name, key_prefix, created_at FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL`,
+		`SELECT id, name, key_prefix, created_at, rpm_limit, tpm_limit FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL`,
 		HashKey(plaintext),
-	).Scan(&k.ID, &k.Name, &k.Prefix, &k.CreatedAt)
+	).Scan(&k.ID, &k.Name, &k.Prefix, &k.CreatedAt, &k.RPM, &k.TPM)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrKeyNotFound
 	}

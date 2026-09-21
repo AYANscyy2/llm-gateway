@@ -2,7 +2,9 @@
 //
 //	llmgw                        serve (default)
 //	llmgw serve
-//	llmgw keys create --name X   create an API key; prints the plaintext once
+//	llmgw keys create --name X [--rpm N] [--tpm N]
+//	                             create an API key; prints the plaintext once.
+//	                             Omitted limits use config defaults.
 package main
 
 import (
@@ -14,6 +16,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,6 +25,7 @@ import (
 	"llmgw/internal/middleware"
 	"llmgw/internal/provider"
 	"llmgw/internal/provider/anthropic"
+	"llmgw/internal/ratelimit"
 	"llmgw/internal/server"
 	"llmgw/internal/store"
 )
@@ -94,7 +98,8 @@ func serve() error {
 			return fmt.Errorf("provider %q: no adapter for type %q", name, p.Type)
 		}
 	}
-	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st}, logger)
+	limiter := ratelimit.New(ratelimit.Options{})
+	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st, Limiter: limiter}, logger)
 	if err != nil {
 		return err
 	}
@@ -109,20 +114,46 @@ func serve() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	return server.Run(ctx, ln, cfg.Server.DrainTimeout, gw.Handler(), logger)
+	// The limiter's janitor is owned here: it runs until the server has
+	// fully stopped (handlers may still reserve during drain) and is waited
+	// for, so the process never exits with it mid-sweep.
+	janitorCtx, stopJanitor := context.WithCancel(context.Background())
+	var janitor sync.WaitGroup
+	janitor.Add(1)
+	go func() {
+		defer janitor.Done()
+		limiter.Run(janitorCtx)
+	}()
+
+	err = server.Run(ctx, ln, cfg.Server.DrainTimeout, gw.Handler(), logger)
+	stopJanitor()
+	janitor.Wait()
+	return err
 }
 
 func keys(args []string) error {
 	if len(args) == 0 || args[0] != "create" {
-		return errors.New("usage: llmgw keys create --name NAME")
+		return errors.New("usage: llmgw keys create --name NAME [--rpm N] [--tpm N]")
 	}
 	fs := flag.NewFlagSet("keys create", flag.ContinueOnError)
 	name := fs.String("name", "", "human-readable key name")
+	rpm := fs.Int("rpm", 0, "requests per minute (0 = config default)")
+	tpm := fs.Int("tpm", 0, "tokens per minute (0 = config default)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if *name == "" {
 		return errors.New("--name is required")
+	}
+	if *rpm < 0 || *tpm < 0 {
+		return errors.New("--rpm and --tpm must be positive")
+	}
+	var limits store.KeyLimits
+	if *rpm > 0 {
+		limits.RPM = rpm
+	}
+	if *tpm > 0 {
+		limits.TPM = tpm
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -135,13 +166,21 @@ func keys(args []string) error {
 	}
 	defer st.Close()
 
-	plaintext, key, err := st.CreateKey(ctx, *name)
+	plaintext, key, err := st.CreateKey(ctx, *name, limits)
 	if err != nil {
 		return err
 	}
 	// Plaintext goes to stdout alone so scripts can capture it; the
 	// metadata goes to stderr.
-	fmt.Fprintf(os.Stderr, "created key id=%d name=%q prefix=%s (shown once)\n", key.ID, key.Name, key.Prefix)
+	fmt.Fprintf(os.Stderr, "created key id=%d name=%q prefix=%s rpm=%s tpm=%s (shown once)\n",
+		key.ID, key.Name, key.Prefix, limitString(key.RPM), limitString(key.TPM))
 	fmt.Println(plaintext)
 	return nil
+}
+
+func limitString(v *int) string {
+	if v == nil {
+		return "default"
+	}
+	return fmt.Sprint(*v)
 }

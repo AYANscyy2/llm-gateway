@@ -8,7 +8,9 @@ cd "$(dirname "$0")/.."
 docker compose up -d --wait postgres
 export LLMGW_TEST_DATABASE_URL="postgres://llmgw:llmgw@localhost:${PGPORT:-5433}/llmgw?sslmode=disable"
 
-go test -race -count=1 -tags=integration ./...
+# -p 1: packages share one database and the store tests reset its schema,
+# so package-level parallelism would race.
+go test -race -count=1 -p 1 -tags=integration ./...
 rc=$?
 
 if [ "${STOP:-0}" = "1" ]; then docker compose stop postgres; fi

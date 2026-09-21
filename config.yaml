@@ -4,6 +4,10 @@
 #   LLMGW_DATABASE_URL (required), LLMGW_DB_MAX_CONNS (optional)
 defaults:
   max_tokens: 1024
+  # Per-key rate limits for keys created without their own
+  # (llmgw keys create --rpm N --tpm N). In-memory, per gateway process.
+  rpm: 60
+  tpm: 100000
 
 providers:
   - name: anthropic-mock

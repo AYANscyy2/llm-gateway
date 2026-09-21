@@ -11,6 +11,7 @@ import (
 
 	"llmgw/internal/openai"
 	"llmgw/internal/provider"
+	"llmgw/internal/ratelimit"
 	"llmgw/internal/sse"
 	"llmgw/internal/usage"
 )
@@ -25,9 +26,10 @@ import (
 // JSON error with a real status. After it, the client has a 200 and an
 // open event stream; failures are reported as an in-band error event and
 // the stream is closed without [DONE].
-func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, route Route, req *openai.ChatRequest, start time.Time, ev usage.Event) {
+func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, route Route, req *openai.ChatRequest, start time.Time, ev usage.Event, res *ratelimit.Reservation) {
 	sp, ok := route.Provider.(provider.StreamProvider)
 	if !ok {
+		res.Reconcile(0)
 		openai.WriteError(w, http.StatusBadRequest, openai.ErrTypeInvalidRequest,
 			"streaming is not supported for this model", "stream", "unsupported_parameter")
 		return
@@ -36,14 +38,16 @@ func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, r
 	st, err := sp.Stream(ctx, route.UpstreamModel, req)
 	if err != nil {
 		g.writeProviderError(ctx, w, err)
-		g.recordFailure(ctx, ev, err, start)
+		g.recordFailure(ctx, ev, err, start, res)
 		return
 	}
 	defer st.Close()
 
-	// acct collects what the usage row needs from the loop below.
+	// acct collects what the usage row needs from the loop below. The
+	// deferred recordStream runs on every exit, so a client-cancelled
+	// stream reconciles its reservation just like a completed one.
 	acct := streamAccounting{}
-	defer func() { g.recordStream(ctx, ev, st, acct, start) }()
+	defer func() { g.recordStream(ctx, ev, st, acct, start, res) }()
 
 	sw := sse.NewWriter(w, g.writeTimeout)
 	if err := sw.WriteHeader(http.StatusOK); err != nil {
@@ -110,9 +114,10 @@ func (a *streamAccounting) observe(c *openai.ChatChunk, start time.Time) {
 // recordStream builds the usage row for a stream that got past the commit
 // point. Provider-reported counts win; anything the upstream never told us
 // is estimated from the text we actually delivered and flagged as such.
-func (g *Gateway) recordStream(ctx context.Context, ev usage.Event, st provider.Stream, acct streamAccounting, start time.Time) {
+func (g *Gateway) recordStream(ctx context.Context, ev usage.Event, st provider.Stream, acct streamAccounting, start time.Time, res *ratelimit.Reservation) {
 	var unsupported *provider.UnsupportedParamError
 	if errors.As(acct.err, &unsupported) {
+		res.Reconcile(0)
 		return
 	}
 	switch {
@@ -139,7 +144,7 @@ func (g *Gateway) recordStream(ctx context.Context, ev usage.Event, st provider.
 		ms := int(acct.ttft.Milliseconds())
 		ev.TTFTMS = &ms
 	}
-	g.record(ctx, ev)
+	g.record(ctx, ev, res)
 }
 
 // writeStreamError emits an OpenAI-shaped error as an SSE event. The HTTP

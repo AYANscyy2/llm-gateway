@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"llmgw/internal/auth"
@@ -18,6 +19,8 @@ import (
 	"llmgw/internal/middleware"
 	"llmgw/internal/openai"
 	"llmgw/internal/provider"
+	"llmgw/internal/ratelimit"
+	"llmgw/internal/store"
 	"llmgw/internal/usage"
 )
 
@@ -31,27 +34,30 @@ type Route struct {
 	DefaultMaxTokens int
 }
 
-// Deps are the persistence-backed collaborators. Both are interfaces so
-// tests run without a database.
+// Deps are the shared collaborators. Keys and Usage are interfaces so
+// tests run without a database; Limiter is in-memory and used as is (its
+// clock is injectable, which is all tests need).
 type Deps struct {
-	Keys  auth.Authenticator
-	Usage usage.Recorder
+	Keys    auth.Authenticator
+	Usage   usage.Recorder
+	Limiter *ratelimit.Limiter
 }
 
 // Gateway holds the routing table and shared dependencies.
 type Gateway struct {
-	routes       map[string]Route
-	deps         Deps
-	logger       *slog.Logger
-	writeTimeout time.Duration
+	routes        map[string]Route
+	deps          Deps
+	logger        *slog.Logger
+	writeTimeout  time.Duration
+	defaultLimits ratelimit.Limits
 }
 
 // New builds the gateway from validated config plus a provider instance per
 // configured provider name. It fails if a model references a provider the
 // caller didn't supply; config validation should have caught this already.
 func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, logger *slog.Logger) (*Gateway, error) {
-	if deps.Keys == nil || deps.Usage == nil {
-		return nil, errors.New("gateway: Deps.Keys and Deps.Usage are required")
+	if deps.Keys == nil || deps.Usage == nil || deps.Limiter == nil {
+		return nil, errors.New("gateway: Deps.Keys, Deps.Usage and Deps.Limiter are required")
 	}
 	routes := make(map[string]Route, len(cfg.Models))
 	for name, m := range cfg.Models {
@@ -61,7 +67,10 @@ func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, 
 		}
 		routes[name] = Route{Provider: p, ProviderName: m.Provider, UpstreamModel: m.UpstreamModel, DefaultMaxTokens: m.DefaultMaxTokens}
 	}
-	return &Gateway{routes: routes, deps: deps, logger: logger, writeTimeout: cfg.Server.WriteTimeout}, nil
+	return &Gateway{
+		routes: routes, deps: deps, logger: logger, writeTimeout: cfg.Server.WriteTimeout,
+		defaultLimits: ratelimit.Limits{RPM: cfg.Defaults.RPM, TPM: cfg.Defaults.TPM},
+	}, nil
 }
 
 // Handler returns the fully wired http.Handler including middleware.
@@ -111,15 +120,22 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		req.MaxTokens = &d
 	}
 	ev := g.newEvent(ctx, route, req)
+	// Rate limiting sits here, after auth and before any upstream call. It
+	// needs the decoded body (prompt size, effective max_tokens), which is
+	// why it is not a middleware.
+	res, ok := g.reserve(ctx, w, req, ev, start)
+	if !ok {
+		return
+	}
 	if req.Stream {
-		g.streamCompletion(ctx, w, route, req, start, ev)
+		g.streamCompletion(ctx, w, route, req, start, ev, res)
 		return
 	}
 
 	resp, err := route.Provider.ChatCompletion(ctx, route.UpstreamModel, req)
 	if err != nil {
 		g.writeProviderError(ctx, w, err)
-		g.recordFailure(ctx, ev, err, start)
+		g.recordFailure(ctx, ev, err, start, res)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -134,7 +150,101 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		ev.FinishReason = resp.Choices[0].FinishReason
 	}
 	ev.LatencyMS = int(time.Since(start).Milliseconds())
-	g.record(ctx, ev)
+	g.record(ctx, ev, res)
+}
+
+// reserve admits the request on the key's RPM and TPM buckets. The token
+// reservation is the prompt estimate plus max_tokens, since the output is
+// unknown until the request ends; record() reconciles it against the real
+// count. On rejection it writes the response (429, or 400 when the request
+// could never fit) and returns ok=false. x-ratelimit-* headers are set on
+// every outcome.
+func (g *Gateway) reserve(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, ev usage.Event, start time.Time) (*ratelimit.Reservation, bool) {
+	key, _ := auth.KeyFrom(ctx)
+	limits := g.limitsFor(key)
+	want := reservationFor(req)
+	res, err := g.deps.Limiter.Reserve(key.ID, limits, want)
+	var limited *ratelimit.LimitedError
+	var oversized *ratelimit.OversizedError
+	switch {
+	case errors.As(err, &oversized):
+		openai.WriteError(w, http.StatusBadRequest, openai.ErrTypeInvalidRequest,
+			fmt.Sprintf("this request would need about %d tokens, more than the key's limit of %d tokens per minute; reduce max_tokens or the prompt",
+				oversized.Tokens, oversized.Capacity), "max_tokens", "tokens_exceed_rate_limit")
+		return nil, false
+	case errors.As(err, &limited):
+		setRateLimitHeaders(w.Header(), limited.State)
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(limited.RetryAfter)))
+		limit, remaining := limits.RPM, limited.State.RemainingRequests
+		if limited.Dimension == "tokens" {
+			limit, remaining = limits.TPM, limited.State.RemainingTokens
+		}
+		openai.WriteError(w, http.StatusTooManyRequests, openai.ErrTypeRateLimit,
+			fmt.Sprintf("Rate limit reached for %s on %s per minute: limit %d, remaining %d, requested %d. Please try again in %s.",
+				req.Model, limited.Dimension, limit, remaining, limited.Requested, limited.RetryAfter.Round(time.Millisecond)),
+			"", "rate_limit_exceeded")
+		ev.Status = usage.StatusRateLimited
+		ev.Source = usage.SourceEstimated
+		ev.LatencyMS = int(time.Since(start).Milliseconds())
+		g.record(ctx, ev, nil)
+		return nil, false
+	case err != nil:
+		// Only ErrInvalidLimits, which config and schema validation rule
+		// out; treat it as a gateway bug rather than blame the client.
+		g.logger.ErrorContext(ctx, "rate limiter rejected limits", slog.String("err", err.Error()))
+		openai.WriteError(w, http.StatusInternalServerError, openai.ErrTypeAPI, "rate limiter misconfigured", "", "rate_limiter_error")
+		return nil, false
+	}
+	setRateLimitHeaders(w.Header(), res.State)
+	return res, true
+}
+
+// limitsFor applies the config defaults to a key's NULL limits.
+func (g *Gateway) limitsFor(k store.Key) ratelimit.Limits {
+	lim := g.defaultLimits
+	if k.RPM != nil {
+		lim.RPM = *k.RPM
+	}
+	if k.TPM != nil {
+		lim.TPM = *k.TPM
+	}
+	return lim
+}
+
+// reservationFor estimates a request's token cost upfront: the prompt at
+// ~4 chars/token plus the completion ceiling, which the handler has
+// already defaulted.
+func reservationFor(req *openai.ChatRequest) int {
+	chars := 0
+	for _, m := range req.Messages {
+		chars += len(m.Content)
+	}
+	n := usage.EstimateBytes(chars)
+	switch {
+	case req.MaxCompletionTokens != nil:
+		n += *req.MaxCompletionTokens
+	case req.MaxTokens != nil:
+		n += *req.MaxTokens
+	}
+	return n
+}
+
+func setRateLimitHeaders(h http.Header, st ratelimit.State) {
+	h.Set("x-ratelimit-limit-requests", strconv.Itoa(st.Limits.RPM))
+	h.Set("x-ratelimit-limit-tokens", strconv.Itoa(st.Limits.TPM))
+	h.Set("x-ratelimit-remaining-requests", strconv.Itoa(st.RemainingRequests))
+	h.Set("x-ratelimit-remaining-tokens", strconv.Itoa(st.RemainingTokens))
+	// OpenAI formats reset times as Go durations ("6m0s", "1.5s"), which
+	// is also what Duration.String produces.
+	h.Set("x-ratelimit-reset-requests", st.ResetRequests.Round(time.Millisecond).String())
+	h.Set("x-ratelimit-reset-tokens", st.ResetTokens.Round(time.Millisecond).String())
+}
+
+// retryAfterSeconds rounds up to whole seconds, never below 1: the header
+// is integer seconds and "0" would invite an immediate retry that fails.
+func retryAfterSeconds(d time.Duration) int {
+	s := int((d + time.Second - 1) / time.Second)
+	return max(s, 1)
 }
 
 // newEvent seeds the usage row with what's known before calling upstream.
@@ -155,9 +265,10 @@ func (g *Gateway) newEvent(ctx context.Context, route Route, req *openai.ChatReq
 // recordFailure writes the row for a request that reached upstream and
 // failed. Requests rejected before upstream (unsupported params) leave no
 // row: nothing was consumed.
-func (g *Gateway) recordFailure(ctx context.Context, ev usage.Event, err error, start time.Time) {
+func (g *Gateway) recordFailure(ctx context.Context, ev usage.Event, err error, start time.Time, res *ratelimit.Reservation) {
 	var unsupported *provider.UnsupportedParamError
 	if errors.As(err, &unsupported) {
+		res.Reconcile(0)
 		return
 	}
 	ev.Status = usage.StatusError
@@ -166,15 +277,20 @@ func (g *Gateway) recordFailure(ctx context.Context, ev usage.Event, err error, 
 	}
 	ev.Source = usage.SourceEstimated
 	ev.LatencyMS = int(time.Since(start).Milliseconds())
-	g.record(ctx, ev)
+	g.record(ctx, ev, res)
 }
 
-// record persists ev on a context that survives client disconnect: the
-// response is already sent, and a cancelled request still consumed tokens.
+// record settles the rate-limit reservation against the tokens the row
+// reports (provider-counted or estimated, both count) and then persists
+// ev on a context that survives client disconnect: the response is
+// already sent, and a cancelled request still consumed tokens.
 // context.WithoutCancel keeps the request's values (request_id for the
 // log line) but detaches from its cancellation. Failures are logged and
 // never affect the response, which is already on the wire.
-func (g *Gateway) record(ctx context.Context, ev usage.Event) {
+func (g *Gateway) record(ctx context.Context, ev usage.Event, res *ratelimit.Reservation) {
+	if res != nil {
+		res.Reconcile(ev.PromptTokens + ev.CompletionTokens)
+	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := g.deps.Usage.RecordUsage(rctx, ev); err != nil {

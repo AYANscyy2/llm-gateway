@@ -9,6 +9,7 @@ import (
 const validYAML = `
 defaults:
   max_tokens: 512
+  rpm: 30
 providers:
   - name: mock
     type: anthropic
@@ -50,6 +51,9 @@ func TestParseValid(t *testing.T) {
 	}
 	if got := cfg.Models["big"].DefaultMaxTokens; got != 4096 {
 		t.Errorf("DefaultMaxTokens explicit = %d, want 4096", got)
+	}
+	if cfg.Defaults.RPM != 30 || cfg.Defaults.TPM != 100_000 {
+		t.Errorf("rate limit defaults = rpm %d tpm %d, want 30/100000", cfg.Defaults.RPM, cfg.Defaults.TPM)
 	}
 	if cfg.Server.Addr != ":9999" || cfg.Server.DrainTimeout != 3*time.Second || cfg.Server.DatabaseURL != "postgres://x" {
 		t.Errorf("Server = %+v", cfg.Server)
@@ -110,6 +114,18 @@ func TestParseErrors(t *testing.T) {
 			yaml: validYAML,
 			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DRAIN_TIMEOUT": "soon", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: "LLMGW_DRAIN_TIMEOUT",
+		},
+		{
+			name: "negative rpm",
+			yaml: strings.Replace(validYAML, "rpm: 30", "rpm: -1", 1),
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: "defaults.rpm must be between 1 and 50000000",
+		},
+		{
+			name: "tpm too large",
+			yaml: strings.Replace(validYAML, "rpm: 30", "tpm: 50000001", 1),
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: "defaults.tpm must be between 1 and 50000000",
 		},
 		{
 			name: "missing database url",

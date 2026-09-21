@@ -119,3 +119,12 @@ Details: docs/DECISIONS.md #6–#8.
 after the response on `context.WithoutCancel`; provider token counts, else
 `usage_source='estimated'`. Keys SHA-256 hashed, one lookup per request, no
 cache. Store tests are `-tags=integration` (`scripts/integration.sh`). Details: DECISIONS #9–#11.
+
+### Phase 4 (approved 2026-09-21)
+`internal/ratelimit`: per-key bucket with two gauges under one mutex,
+lazy integer refill, reserve (`est_input + max_tokens`) then reconcile
+once in `gateway.record`; overrun = debt floored at -cap. Plain mutex+map
+index, benchmarks committed; janitor `Run(ctx)` owned by main. Limits in
+`api_keys` (NULL → config defaults), read per request, no cache. 429 with
+`Retry-After` + `x-ratelimit-*`; oversized → 400. Single replica; Redis
+GCRA is the multi-replica plan. Details: DECISIONS #14–#17.

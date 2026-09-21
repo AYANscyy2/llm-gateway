@@ -60,6 +60,26 @@ grep -q '"finish_reason":"stop"' "$body" || { echo "FAIL: no finish_reason"; exi
 grep -q '"total_tokens":' "$body" || { echo "FAIL: no usage chunk"; exit 1; }
 tail -c 20 "$body" | grep -q '\[DONE\]' || { echo "FAIL: no [DONE] at end"; exit 1; }
 
+# --- rate limiting: a key with rpm=2 gets a 429 on the third request ---
+LKEY=$($COMPOSE exec -T gateway /app keys create --name smoke-limited --rpm 2 2>/dev/null)
+[[ "$LKEY" == llmgw_* ]] || { echo "FAIL: limited key creation returned '$LKEY'"; exit 1; }
+codes=""
+for i in 1 2 3; do
+  status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $LKEY" -H "X-Request-ID: smoke-rl-$i" \
+    -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"x"}],"max_tokens":8}' "$GW/v1/chat/completions")
+  codes="$codes$status "
+done
+echo "rate limit statuses: $codes"
+[ "$codes" = "200 200 429 " ] || { echo "FAIL: expected 200 200 429"; exit 1; }
+grep -qi '^retry-after: [0-9]' "$hdrs" || { echo "FAIL: 429 lacks Retry-After"; exit 1; }
+grep -qi '^x-ratelimit-limit-requests: 2' "$hdrs" || { echo "FAIL: x-ratelimit-limit-requests"; exit 1; }
+grep -qi '^x-ratelimit-remaining-requests: 0' "$hdrs" || { echo "FAIL: x-ratelimit-remaining-requests"; exit 1; }
+grep -q '"type":"rate_limit_error"' "$body" || { echo "FAIL: 429 body not rate_limit_error: $(cat "$body")"; exit 1; }
+rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+  "SELECT count(*) FROM usage_events WHERE request_id='smoke-rl-3' AND status='rate_limited' AND prompt_tokens=0 AND completion_tokens=0")
+[ "$rows" = "1" ] || { echo "FAIL: expected a rate_limited usage row, got '$rows'"; exit 1; }
+
 # --- usage rows persisted (recorded after the response; allow a moment) ---
 sleep 1
 rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \

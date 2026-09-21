@@ -46,9 +46,12 @@ type Model struct {
 	DefaultMaxTokens int `yaml:"default_max_tokens"`
 }
 
-// Defaults are fallbacks applied to models that don't set their own.
+// Defaults are fallbacks applied to models and keys that don't set their own.
 type Defaults struct {
 	MaxTokens int `yaml:"max_tokens"`
+	// RPM and TPM apply to API keys whose own limits are NULL.
+	RPM int `yaml:"rpm"`
+	TPM int `yaml:"tpm"`
 }
 
 // File is the shape of config.yaml.
@@ -78,10 +81,15 @@ type Config struct {
 }
 
 const (
-	defaultAddr           = ":8080"
-	defaultDrainTimeout   = 10 * time.Second
-	defaultWriteTimeout   = 30 * time.Second
-	defaultMaxTokens      = 1024
+	defaultAddr         = ":8080"
+	defaultDrainTimeout = 10 * time.Second
+	defaultWriteTimeout = 30 * time.Second
+	defaultMaxTokens    = 1024
+	defaultRPM          = 60
+	defaultTPM          = 100_000
+	// maxRateLimit keeps the limiter's integer refill arithmetic
+	// (milliseconds × capacity) far from overflow.
+	maxRateLimit          = 50_000_000
 	defaultRequestTimeout = 60 * time.Second
 )
 
@@ -115,6 +123,19 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 		cfg.Defaults.MaxTokens = defaultMaxTokens
 	} else if cfg.Defaults.MaxTokens < 0 {
 		errs = append(errs, errors.New("defaults.max_tokens must be positive"))
+	}
+
+	for _, l := range []struct {
+		name string
+		dst  *int
+		def  int
+	}{{"rpm", &cfg.Defaults.RPM, defaultRPM}, {"tpm", &cfg.Defaults.TPM, defaultTPM}} {
+		switch {
+		case *l.dst == 0:
+			*l.dst = l.def
+		case *l.dst < 0 || *l.dst > maxRateLimit:
+			errs = append(errs, fmt.Errorf("defaults.%s must be between 1 and %d", l.name, maxRateLimit))
+		}
 	}
 
 	if len(f.Providers) == 0 {

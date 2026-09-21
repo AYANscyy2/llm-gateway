@@ -76,9 +76,13 @@ func TestMigrateIdempotentAndConcurrent(t *testing.T) {
 			t.Errorf("concurrent migrate: %v", err)
 		}
 	}
+	files, err := listMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var n int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("schema_migrations rows = %d, err %v", n, err)
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != len(files) {
+		t.Fatalf("schema_migrations rows = %d, err %v, want %d (one per embedded file)", n, err, len(files))
 	}
 }
 
@@ -86,7 +90,7 @@ func TestKeys(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
 
-	plain, k, err := s.CreateKey(ctx, "test")
+	plain, k, err := s.CreateKey(ctx, "test", KeyLimits{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +113,9 @@ func TestKeys(t *testing.T) {
 	if err != nil || got.ID != k.ID {
 		t.Fatalf("lookup = %+v, %v", got, err)
 	}
+	if got.RPM != nil || got.TPM != nil {
+		t.Errorf("limits should be nil (config default), got %+v", got.KeyLimits)
+	}
 	if _, err := s.LookupKey(ctx, plain+"x"); !errors.Is(err, ErrKeyNotFound) {
 		t.Errorf("wrong key err = %v", err)
 	}
@@ -120,10 +127,36 @@ func TestKeys(t *testing.T) {
 	}
 }
 
+func TestKeyLimits(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	rpm, tpm := 5, 5000
+	plain, _, err := s.CreateKey(ctx, "limited", KeyLimits{RPM: &rpm, TPM: &tpm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LookupKey(ctx, plain)
+	if err != nil || got.RPM == nil || got.TPM == nil || *got.RPM != 5 || *got.TPM != 5000 {
+		t.Fatalf("lookup = %+v, %v", got.KeyLimits, err)
+	}
+	// A change in the table is visible on the next lookup: no cache.
+	if _, err := s.pool.Exec(ctx, `UPDATE api_keys SET rpm_limit = 9, tpm_limit = NULL WHERE id = $1`, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.LookupKey(ctx, plain)
+	if err != nil || got.RPM == nil || *got.RPM != 9 || got.TPM != nil {
+		t.Fatalf("after update = %+v, %v", got.KeyLimits, err)
+	}
+	zero := 0
+	if _, _, err := s.CreateKey(ctx, "bad", KeyLimits{RPM: &zero}); err == nil {
+		t.Fatal("rpm_limit = 0 must violate the CHECK constraint")
+	}
+}
+
 func TestRecordUsage(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
-	_, k, err := s.CreateKey(ctx, "u")
+	_, k, err := s.CreateKey(ctx, "u", KeyLimits{})
 	if err != nil {
 		t.Fatal(err)
 	}

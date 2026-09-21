@@ -251,3 +251,125 @@ output and rots unnoticed.
 
 **Consequences.** `go vet` must be run with and without the tag or tagged
 files aren't checked.
+
+## 14. Rate limiting is per-key token buckets with lazy refill, in one process (Phase 4)
+
+**Context.** Every key needs a requests-per-minute and tokens-per-minute
+ceiling. Limits live in `api_keys.rpm_limit / tpm_limit` (NULL → config
+`defaults.rpm / tpm`) and ride on `store.Key`, so a change is seen by the
+very next request: there is no auth cache (#11). If one is ever added,
+limit propagation lag becomes its TTL, automatically.
+
+**Decision.** `internal/ratelimit`: one `bucket` per key holding two
+gauges (requests, tokens) under **one `sync.Mutex`**. A gauge stores only
+`level` and `last`; every access computes the refill from elapsed time in
+integer milliseconds and advances `last` by the time it actually consumed,
+so sub-token fractions carry over. Capacity equals the per-minute limit
+(burst = one minute). No goroutine or ticker per key: a refill goroutine
+per key would be K sleepers waking every second to do what a subtraction
+does on demand. `Reserve` refills both gauges, checks both, and consumes
+both or neither, so a TPM rejection never costs a request slot and vice
+versa. The bucket lock is held for arithmetic only, never across I/O; the
+`Reservation` carries a pointer, not the lock.
+
+Limiter state is in-memory and **per process**. With N replicas each
+enforces the full limit independently, so a key can get up to N× its
+quota. The options when that matters: (a) Redis GCRA, one `EVAL` per
+request that checks both dimensions atomically (~0.2 ms, one more
+dependency and failure mode); (b) per-replica shares (limit/N, no
+coordination, under-admits when traffic is skewed to one replica). (a) is
+the right answer for a real multi-tenant deployment; not built now.
+
+**Rejected.** Sliding-window log (exact, but O(requests) memory per key
+and no natural token dimension). GCRA in-process (equivalent math, less
+readable than "level and last refill" for a two-dimension bucket).
+
+**Consequences.** Config caps limits at 50M/min so `elapsed_ms × cap`
+can't overflow int64. `x-ratelimit-reset-*` is the time until the gauge
+is full, formatted as a Go duration like OpenAI's own headers.
+
+## 15. Bucket index is a plain mutex + map; benchmarks decide when to shard (Phase 4)
+
+**Context.** The per-key buckets need an index. The access pattern is:
+one lookup per request, keys written once and read many times, occasional
+eviction.
+
+**Decision.** `sync.Mutex` + `map[int64]*bucket`, lock held only for the
+pointer lookup or insert. `bench_test.go` (`BenchmarkReserveSameKey`,
+`BenchmarkReserveManyKeys`, `b.RunParallel`) is committed so the choice
+is measurable; on the dev machine (Core 5 210H, Go 1.26) at 8 threads it
+is 460 ns/op on one hot key vs 237 ns/op across 1024 keys, 1 alloc/op
+(the `Reservation`). The gap is the per-bucket mutex, which is the
+intended serialization point; the sub-linear scaling from 4 → 8 threads
+on many keys (131 → 237 ns) is the map mutex.
+
+**Rejected.** `sync.RWMutex`: for a critical section this short the
+reader-count atomics cost more than the exclusion they avoid. `sync.Map`:
+its lock-free `Load` is the best fit for "write once, read forever" keys,
+and it is the first thing to try if the map mutex ever shows up in Phase 7
+numbers, but eviction via `Range`+`Delete` and the interface boxing per
+op make it a worse default. Sharded mutexes: the same upgrade with more
+code; not until measured.
+
+**Consequences.** The `bucket` pointer can be held by a request after the
+janitor has deleted it from the map. The bucket carries an `evicted`
+flag set under its own lock; `Reserve` re-looks-up on seeing it, and
+`Reconcile` becomes a no-op rather than re-inserting (a re-inserted
+bucket would start full: a free minute).
+
+## 16. TPM is reserve-then-reconcile; overrun becomes debt, not a late rejection (Phase 4)
+
+**Context.** Output tokens are unknown until the response ends. A limiter
+that only charges afterwards can't stop a burst; one that charges
+`max_tokens` upfront and never refunds punishes everyone who sets a
+generous ceiling.
+
+**Decision.** `Reserve` charges `ceil(prompt_chars / 4) + max_tokens`
+(after the model default). `record()` reconciles exactly once per
+request against the usage row's `prompt + completion`, provider-reported
+or estimated (#10), on every exit path: JSON success, upstream error
+(zeros → full refund), stream completed, stream error, and
+client-cancelled stream. Refund is `reserved − actual`, capped at
+capacity. If `actual > reserved` the gauge goes **negative**, floored at
+`−capacity`, and later requests wait it out. Debt beats rejecting after
+the fact because the tokens are already spent: a 429 after a 200 tells
+the client nothing it can act on, while debt delays the *next* request by
+exactly the overrun. A reservation larger than the key's TPM capacity is a
+400 (`tokens_exceed_rate_limit`, `param: max_tokens`) with no usage row:
+it could never succeed, so `Retry-After` would be a lie.
+
+The janitor never evicts a bucket with an open reservation
+(`inflight > 0`), so a reconcile always finds its bucket alive; idle TTL
+(10 min) exceeds the longest refill-from-debt (2 min), so a re-created
+bucket starting full is exactly what refill would have computed.
+
+**Rejected.** Charging only the prompt upfront and the completion after:
+lets a burst of `max_tokens` requests through. Streaming
+`Reconcile` per chunk: more lock traffic for no better answer than one
+settle at the end.
+
+**Consequences.** `x-ratelimit-remaining-tokens` on a response reflects
+the reservation, not the final count; the next response shows the
+refund. Rate-limited requests leave a `usage_events` row with
+`status = 'rate_limited'`, zero tokens, `usage_source = 'estimated'`.
+
+## 17. The limiter is a handler step, not middleware; the janitor is owned by main (Phase 4)
+
+**Context.** The order is auth → rate limit → upstream. TPM needs the
+decoded body (prompt size, effective `max_tokens`).
+
+**Decision.** `gateway.reserve` runs after route resolution and
+`max_tokens` defaulting, before any provider call. `x-ratelimit-*`
+headers are set before dispatch so they precede the SSE commit point
+(#7). `Limiter.Run(ctx)` is the process's second long-lived goroutine
+(after `Serve`); `main.serve` starts it, cancels it after `server.Run`
+returns, and `Wait`s, so drain-time reservations still find a live
+janitor and the process never exits mid-sweep. Tests cover it with
+`testutil.NoLeaks`.
+
+**Rejected.** RPM in middleware, TPM in the handler: breaks the
+both-or-neither guarantee unless the middleware's charge is compensated
+on a TPM rejection.
+
+**Consequences.** Integration tests share one database and the store
+tests reset its schema, so `scripts/integration.sh` runs with `-p 1`.

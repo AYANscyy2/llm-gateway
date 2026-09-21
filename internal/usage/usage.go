@@ -12,6 +12,9 @@ const (
 	StatusCompleted Status = "completed"
 	StatusError     Status = "error"
 	StatusCancelled Status = "cancelled"
+	// StatusRateLimited marks a request the gateway's own limiter rejected;
+	// no provider was called and both token counts are zero.
+	StatusRateLimited Status = "rate_limited"
 )
 
 // Source says where the token counts came from.
