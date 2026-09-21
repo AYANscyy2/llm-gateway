@@ -373,3 +373,74 @@ on a TPM rejection.
 
 **Consequences.** Integration tests share one database and the store
 tests reset its schema, so `scripts/integration.sh` runs with `-p 1`.
+
+## 18. OpenAI-compatible adapter is a rename, not a translation; the served name is the gateway's call (Phase 5a)
+
+**Context.** Failover needs a second upstream. The gateway's canonical
+types are already the OpenAI wire shape (#1), so an adapter for any
+OpenAI-compatible endpoint (OpenAI, vLLM, the mock) has no translation to
+do. What it does need is the same validation, error classification, and
+stream contract as the Anthropic adapter, so the gateway sees one kind of
+failure regardless of which upstream produced it.
+
+**Decision.** `internal/provider/openaicompat` marshals a copy of the
+request with `model` swapped for the upstream name, validates under the
+same rules as Anthropic (unknown fields, `n != 1`, tool roles,
+`stream_options` without `stream` are all rejected, never dropped), and
+maps failures onto the shared typed/sentinel errors. Streams always send
+`stream_options.include_usage: true` upstream and forward the usage chunk
+only if the client asked, so stream token counts are provider-reported,
+never estimated. Both adapters now share `provider.ClassifyTransportError`,
+`provider.ParseRetryAfter` (`UpstreamError.RetryAfter`, for Phase 5b) and
+`provider.IdleTimer`.
+
+Adapters keep the Phase 1 contract "response `model` = `req.Model`". The
+gateway decides what name a response carries by handing each attempt a
+copy of the request with that name filled in (`attemptRequest`). Every
+attempt marshals its own body from the struct, so nothing downstream ever
+holds a consumed `io.Reader`; that is what makes per-attempt body rebuild
+free in 5b.
+
+**Rejected.** Widening `Provider.ChatCompletion` with a served-model
+parameter: touches both adapters and every test for a value only the
+gateway cares about. Echoing the upstream's own `model` string verbatim:
+real providers return snapshot names (`gpt-4o-2024-08-06`) that leak
+provider detail and break "the model field is what you asked for or what
+we told you".
+
+**Consequences.** The mock gains `POST /v1/chat/completions` driven by the
+same `X-Mock-*` controls. Adding a third OpenAI-compatible upstream is a
+config entry, not code.
+
+## 19. Models are ordered target chains; a different model must be declared (Phase 5a)
+
+**Context.** Failover across providers changes nothing the client can
+see when both targets run the same model. Failover to a *different* model
+changes the answer, and a client that asked for `claude-sonnet-5` should
+not silently get `gpt-4o`.
+
+**Decision.** `models[].targets` is an ordered list of `(provider,
+upstream_model)`; `targets[0]` is the primary. A target whose
+`upstream_model` differs from the primary's must set `cross_model: true`
+or config validation fails; `cross_model` on the primary is also an
+error. A response served by a cross-model target reports that
+`upstream_model` in `model`; a same-model target is invisible. "Same
+model" is the literal same upstream identifier: a provider that renames a
+model is declared cross-model and the client sees the real name. Every
+response, including errors, carries `x-llmgw-provider` and
+`x-llmgw-attempts`; a request the gateway's own limiter rejected carries
+neither, since no upstream was attempted.
+
+In 5a only `targets[0]` is dispatched; the chain is validated and
+resolved so config and routing already have their final shape before the
+retry loop (5b) and breaker (5c) consume it.
+
+**Rejected.** A model-level `allow_cross_model` flag: coarser, and it
+can't express "fallback A is the same model elsewhere, fallback B is a
+different model". Trusting the operator that differently named targets
+are the same model: nothing would then stop a typo from serving the
+wrong model under the requested name.
+
+**Consequences.** The legacy flat `provider`/`upstream_model` keys on a
+model are rejected (unknown fields). Cross-model serving is validated in
+5a but first exercised on the wire in 5b.

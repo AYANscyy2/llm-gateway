@@ -190,8 +190,9 @@ providers:
     api_key_env: KEY
 models:
   - name: gpt-test
-    provider: mock
-    upstream_model: claude-mock
+    targets:
+      - provider: mock
+        upstream_model: claude-mock
     default_max_tokens: 77
 `), keyOnly)
 	if err != nil {
@@ -382,7 +383,7 @@ func TestDefaultMaxTokensApplied(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	cfg, err := config.Parse([]byte("providers:\n  - {name: m, type: anthropic, base_url: "+mock.URL+", api_key_env: K}\nmodels:\n  - {name: x, provider: m, upstream_model: u, default_max_tokens: 77}\n"),
+	cfg, err := config.Parse([]byte("providers:\n  - {name: m, type: anthropic, base_url: "+mock.URL+", api_key_env: K}\nmodels:\n  - {name: x, targets: [{provider: m, upstream_model: u}], default_max_tokens: 77}\n"),
 		keyOnly)
 	if err != nil {
 		t.Fatal(err)

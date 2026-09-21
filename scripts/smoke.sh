@@ -39,6 +39,17 @@ grep -qi '^x-request-id: smoke-1' "$hdrs" || { echo "FAIL: X-Request-ID not echo
 grep -q '"object":"chat.completion"' "$body" || { echo "FAIL: not a chat.completion"; exit 1; }
 grep -q '"total_tokens":' "$body" || { echo "FAIL: usage missing"; exit 1; }
 grep -q '"finish_reason":"stop"' "$body" || { echo "FAIL: finish_reason"; exit 1; }
+grep -q '"model":"gpt-4o-mini"' "$body" || { echo "FAIL: response model"; exit 1; }
+grep -qi '^x-llmgw-provider: openai-mock' "$hdrs" || { echo "FAIL: gpt-4o-mini should be served by openai-mock"; exit 1; }
+grep -qi '^x-llmgw-attempts: 1' "$hdrs" || { echo "FAIL: x-llmgw-attempts"; exit 1; }
+
+# --- second chain: the Anthropic primary serves claude-sonnet-5 ---
+status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
+  -H 'X-Request-ID: smoke-3' \
+  -d '{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hello"}],"max_tokens":16}' "$GW/v1/chat/completions")
+[ "$status" = "200" ] || { echo "FAIL: claude-sonnet-5 expected 200: $status $(cat "$body")"; exit 1; }
+grep -qi '^x-llmgw-provider: anthropic-mock' "$hdrs" || { echo "FAIL: claude-sonnet-5 should be served by anthropic-mock"; exit 1; }
+grep -q '"model":"claude-sonnet-5"' "$body" || { echo "FAIL: response model for claude-sonnet-5"; exit 1; }
 
 status=$(curl -sS -o "$body" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
   -d '{"model":"nope","messages":[{"role":"user","content":"x"}]}' "$GW/v1/chat/completions")
@@ -59,6 +70,7 @@ grep -q '"role":"assistant"' "$body" || { echo "FAIL: no role chunk"; exit 1; }
 grep -q '"finish_reason":"stop"' "$body" || { echo "FAIL: no finish_reason"; exit 1; }
 grep -q '"total_tokens":' "$body" || { echo "FAIL: no usage chunk"; exit 1; }
 tail -c 20 "$body" | grep -q '\[DONE\]' || { echo "FAIL: no [DONE] at end"; exit 1; }
+grep -qi '^x-llmgw-provider: openai-mock' "$hdrs" || { echo "FAIL: stream should be served by openai-mock"; exit 1; }
 
 # --- rate limiting: a key with rpm=2 gets a 429 on the third request ---
 LKEY=$($COMPOSE exec -T gateway /app keys create --name smoke-limited --rpm 2 2>/dev/null)
@@ -83,9 +95,12 @@ rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
 # --- usage rows persisted (recorded after the response; allow a moment) ---
 sleep 1
 rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
-  "SELECT count(*) FROM usage_events WHERE request_id IN ('smoke-1','smoke-2') AND status='completed' AND usage_source='provider'")
-[ "$rows" = "2" ] || { echo "FAIL: expected 2 completed usage rows, got '$rows'"; exit 1; }
+  "SELECT count(*) FROM usage_events WHERE request_id IN ('smoke-1','smoke-2') AND status='completed' AND usage_source='provider' AND provider='openai-mock' AND upstream_model='gpt-4o-mini'")
+[ "$rows" = "2" ] || { echo "FAIL: expected 2 completed openai-mock usage rows, got '$rows'"; exit 1; }
+rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+  "SELECT count(*) FROM usage_events WHERE request_id='smoke-3' AND status='completed' AND provider='anthropic-mock' AND upstream_model='claude-sonnet-5'")
+[ "$rows" = "1" ] || { echo "FAIL: expected 1 anthropic-mock usage row, got '$rows'"; exit 1; }
 $COMPOSE exec -T postgres psql -U llmgw -d llmgw -c \
-  "SELECT request_id, stream, status, prompt_tokens, completion_tokens, usage_source, latency_ms, ttft_ms FROM usage_events WHERE request_id LIKE 'smoke-%' ORDER BY id"
+  "SELECT request_id, provider, upstream_model, stream, status, prompt_tokens, completion_tokens, usage_source, latency_ms, ttft_ms FROM usage_events WHERE request_id LIKE 'smoke-%' ORDER BY id"
 
 echo "SMOKE OK"

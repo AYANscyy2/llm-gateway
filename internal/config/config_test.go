@@ -16,13 +16,24 @@ providers:
     base_url: http://localhost:9090
     api_key_env: MOCK_KEY
     request_timeout: 5s
+  - name: oai
+    type: openai
+    base_url: http://localhost:9090
+    api_key_env: MOCK_KEY
 models:
   - name: gpt-4o-mini
-    provider: mock
-    upstream_model: claude-mock
+    targets:
+      - provider: oai
+        upstream_model: gpt-4o-mini
+      - provider: mock
+        upstream_model: claude-mock
+        cross_model: true
   - name: big
-    provider: mock
-    upstream_model: claude-big
+    targets:
+      - provider: mock
+        upstream_model: claude-big
+      - provider: oai
+        upstream_model: claude-big
     default_max_tokens: 4096
 `
 
@@ -52,6 +63,13 @@ func TestParseValid(t *testing.T) {
 	if got := cfg.Models["big"].DefaultMaxTokens; got != 4096 {
 		t.Errorf("DefaultMaxTokens explicit = %d, want 4096", got)
 	}
+	if got := cfg.Providers["oai"].Type; got != ProviderOpenAI {
+		t.Errorf("oai type = %q, want openai", got)
+	}
+	want := []Target{{Provider: "oai", UpstreamModel: "gpt-4o-mini"}, {Provider: "mock", UpstreamModel: "claude-mock", CrossModel: true}}
+	if got := cfg.Models["gpt-4o-mini"].Targets; len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("targets = %+v, want %+v", got, want)
+	}
 	if cfg.Defaults.RPM != 30 || cfg.Defaults.TPM != 100_000 {
 		t.Errorf("rate limit defaults = rpm %d tpm %d, want 30/100000", cfg.Defaults.RPM, cfg.Defaults.TPM)
 	}
@@ -75,9 +93,45 @@ func TestParseErrors(t *testing.T) {
 		},
 		{
 			name: "model references missing provider",
-			yaml: strings.Replace(validYAML, "provider: mock\n    upstream_model: claude-big", "provider: nope\n    upstream_model: claude-big", 1),
+			yaml: strings.Replace(validYAML, "provider: mock\n        upstream_model: claude-big", "provider: nope\n        upstream_model: claude-big", 1),
 			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
-			want: `model "big": provider "nope" is not defined`,
+			want: `model "big": targets[0]: provider "nope" is not defined`,
+		},
+		{
+			name: "model without targets",
+			yaml: strings.Replace(validYAML, "  - name: big\n    targets:\n      - provider: mock\n        upstream_model: claude-big\n      - provider: oai\n        upstream_model: claude-big\n", "  - name: big\n", 1),
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: `model "big": at least one target is required`,
+		},
+		{
+			name: "legacy flat model shape is rejected",
+			yaml: strings.Replace(validYAML, "  - name: big\n    targets:\n      - provider: mock\n        upstream_model: claude-big\n      - provider: oai\n        upstream_model: claude-big\n", "  - name: big\n    provider: mock\n    upstream_model: claude-big\n", 1),
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: "field provider not found",
+		},
+		{
+			name: "target missing upstream_model",
+			yaml: strings.Replace(validYAML, "      - provider: oai\n        upstream_model: claude-big\n", "      - provider: oai\n", 1),
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: `model "big": targets[1]: upstream_model is required`,
+		},
+		{
+			name: "duplicate target",
+			yaml: strings.Replace(validYAML, "      - provider: oai\n        upstream_model: claude-big\n", "      - provider: mock\n        upstream_model: claude-big\n", 1),
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: `model "big": targets[1]: duplicate target mock/claude-big`,
+		},
+		{
+			name: "different upstream_model without cross_model",
+			yaml: strings.Replace(validYAML, "        upstream_model: claude-mock\n        cross_model: true\n", "        upstream_model: claude-mock\n", 1),
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: `model "gpt-4o-mini": targets[1]: upstream_model "claude-mock" differs from the primary "gpt-4o-mini"; set cross_model: true`,
+		},
+		{
+			name: "cross_model on the primary",
+			yaml: strings.Replace(validYAML, "      - provider: oai\n        upstream_model: gpt-4o-mini\n", "      - provider: oai\n        upstream_model: gpt-4o-mini\n        cross_model: true\n", 1),
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: `model "gpt-4o-mini": targets[0]: cross_model is not allowed on the primary target`,
 		},
 		{
 			name: "bad base_url",
@@ -93,7 +147,7 @@ func TestParseErrors(t *testing.T) {
 		},
 		{
 			name: "unknown provider type",
-			yaml: strings.Replace(validYAML, "type: anthropic", "type: cohere", 1),
+			yaml: strings.Replace(validYAML, "type: openai", "type: cohere", 1),
 			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
 			want: `unknown type "cohere"`,
 		},

@@ -26,8 +26,8 @@ import (
 // JSON error with a real status. After it, the client has a 200 and an
 // open event stream; failures are reported as an in-band error event and
 // the stream is closed without [DONE].
-func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, route Route, req *openai.ChatRequest, start time.Time, ev usage.Event, res *ratelimit.Reservation) {
-	sp, ok := route.Provider.(provider.StreamProvider)
+func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, target Target, req *openai.ChatRequest, start time.Time, ev usage.Event, res *ratelimit.Reservation) {
+	sp, ok := target.Provider.(provider.StreamProvider)
 	if !ok {
 		res.Reconcile(0)
 		openai.WriteError(w, http.StatusBadRequest, openai.ErrTypeInvalidRequest,
@@ -35,7 +35,7 @@ func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, r
 		return
 	}
 
-	st, err := sp.Stream(ctx, route.UpstreamModel, req)
+	st, err := sp.Stream(ctx, target.UpstreamModel, attemptRequest(target, req))
 	if err != nil {
 		g.writeProviderError(ctx, w, err)
 		g.recordFailure(ctx, ev, err, start, res)

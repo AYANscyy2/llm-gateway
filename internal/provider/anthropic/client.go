@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -67,16 +65,16 @@ func (c *Client) ChatCompletion(ctx context.Context, upstreamModel string, req *
 
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
-		return nil, classifyTransportError(err)
+		return nil, provider.ClassifyTransportError(err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, classifyTransportError(err)
+		return nil, provider.ClassifyTransportError(err)
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, upstreamError(resp.StatusCode, raw)
+		return nil, upstreamError(resp, raw, c.now())
 	}
 	var aresp Response
 	if err := json.Unmarshal(raw, &aresp); err != nil || aresp.Type != "message" {
@@ -85,23 +83,8 @@ func (c *Client) ChatCompletion(ctx context.Context, upstreamModel string, req *
 	return TranslateResponse(req.Model, c.now(), &aresp), nil
 }
 
-func classifyTransportError(err error) error {
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("%w: %v", provider.ErrUpstreamTimeout, err)
-	case errors.Is(err, context.Canceled):
-		// Client went away or server is draining; propagate as-is so the
-		// gateway can tell it apart from an upstream fault.
-		return err
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return fmt.Errorf("%w: %v", provider.ErrUpstreamTimeout, err)
-	}
-	return fmt.Errorf("%w: %v", provider.ErrUpstreamUnavailable, err)
-}
-
-func upstreamError(status int, raw []byte) error {
+func upstreamError(resp *http.Response, raw []byte, now time.Time) error {
+	status := resp.StatusCode
 	msg := strings.TrimSpace(string(raw))
 	var er ErrorResponse
 	if json.Unmarshal(raw, &er) == nil && er.Error.Message != "" {
@@ -111,5 +94,5 @@ func upstreamError(status int, raw []byte) error {
 		msg = msg[:512]
 	}
 	retryable := status == http.StatusTooManyRequests || status == 529 || status/100 == 5
-	return &provider.UpstreamError{Status: status, Retryable: retryable, Message: msg}
+	return &provider.UpstreamError{Status: status, Retryable: retryable, Message: msg, RetryAfter: provider.ParseRetryAfter(resp.Header, now)}
 }

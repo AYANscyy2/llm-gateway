@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"time"
 )
 
 // streamAnthropic emits the Anthropic Messages SSE sequence:
@@ -24,18 +23,6 @@ func (m *Mock) streamAnthropic(w http.ResponseWriter, r *http.Request, c control
 			return false
 		}
 		return rc.Flush() == nil
-	}
-	// wait sleeps d unless the client goes away first.
-	wait := func(d time.Duration) bool {
-		if d <= 0 {
-			return r.Context().Err() == nil
-		}
-		select {
-		case <-time.After(d):
-			return true
-		case <-r.Context().Done():
-			return false
-		}
 	}
 
 	msgID := "msg_mock_stream"
@@ -71,8 +58,7 @@ func (m *Mock) streamAnthropic(w http.ResponseWriter, r *http.Request, c control
 		if i == 0 {
 			delay = c.ttft
 		}
-		if !wait(delay) {
-			m.cancelled(r)
+		if !m.waitLatency(r, delay) {
 			return
 		}
 		text := word

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"llmgw/internal/openai"
@@ -51,13 +50,13 @@ func (c *Client) Stream(ctx context.Context, upstreamModel string, req *openai.C
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		cancel()
-		return nil, classifyTransportError(err)
+		return nil, provider.ClassifyTransportError(err)
 	}
 	if resp.StatusCode/100 != 2 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		cancel()
-		return nil, upstreamError(resp.StatusCode, raw)
+		return nil, upstreamError(resp, raw, c.now())
 	}
 
 	s := &stream{
@@ -66,10 +65,9 @@ func (c *Client) Stream(ctx context.Context, upstreamModel string, req *openai.C
 		cancel:       cancel,
 		model:        req.Model,
 		includeUsage: req.IncludeUsage(),
-		idle:         c.requestTimeout,
+		idle:         provider.NewIdleTimer(c.requestTimeout, cancel),
 		now:          c.now,
 	}
-	s.armIdle()
 	return s, nil
 }
 
@@ -83,9 +81,7 @@ type stream struct {
 
 	model        string
 	includeUsage bool
-	idle         time.Duration
-	idleTimer    *time.Timer
-	idleFired    atomic.Bool
+	idle         *provider.IdleTimer
 	now          func() time.Time
 
 	id      string
@@ -94,24 +90,6 @@ type stream struct {
 	pending []*openai.ChatChunk
 	done    bool
 	closed  bool
-}
-
-// armIdle (re)starts the between-events timer. If it fires, the context is
-// cancelled and the next Read fails; Next reports that as a timeout. The
-// timer callback runs on a runtime-managed goroutine and only calls cancel,
-// so there is nothing to leak.
-func (s *stream) armIdle() {
-	if s.idle <= 0 {
-		return
-	}
-	if s.idleTimer == nil {
-		s.idleTimer = time.AfterFunc(s.idle, func() {
-			s.idleFired.Store(true)
-			s.cancel()
-		})
-		return
-	}
-	s.idleTimer.Reset(s.idle)
 }
 
 func (s *stream) Next() (*openai.ChatChunk, error) {
@@ -128,7 +106,7 @@ func (s *stream) Next() (*openai.ChatChunk, error) {
 		if err != nil {
 			return nil, s.readError(err)
 		}
-		s.armIdle()
+		s.idle.Touch()
 		chunk, err := s.translate(ev)
 		if err != nil {
 			return nil, err
@@ -146,10 +124,10 @@ func (s *stream) readError(err error) error {
 	switch {
 	case errors.Is(err, io.EOF):
 		return fmt.Errorf("%w: stream ended before message_stop", provider.ErrUpstreamMalformed)
-	case s.idleFired.Load():
+	case s.idle.Fired():
 		// Our own idle timer cancelled the context: a timeout, not a caller
 		// cancellation.
-		return fmt.Errorf("%w: no event for %s", provider.ErrUpstreamTimeout, s.idle)
+		return fmt.Errorf("%w: no event for %s", provider.ErrUpstreamTimeout, s.idle.Duration())
 	case errors.Is(err, context.Canceled):
 		return context.Canceled
 	default:
@@ -244,9 +222,7 @@ func (s *stream) Close() error {
 		return nil
 	}
 	s.closed = true
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-	}
+	s.idle.Stop()
 	s.cancel()
 	return s.body.Close()
 }

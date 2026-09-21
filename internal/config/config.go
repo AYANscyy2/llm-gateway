@@ -22,6 +22,9 @@ type ProviderType string
 
 const (
 	ProviderAnthropic ProviderType = "anthropic"
+	// ProviderOpenAI is any endpoint speaking the OpenAI Chat Completions
+	// wire format: OpenAI itself, vLLM, the mock.
+	ProviderOpenAI ProviderType = "openai"
 )
 
 // Provider is one upstream endpoint.
@@ -36,14 +39,26 @@ type Provider struct {
 	RequestTimeout time.Duration `yaml:"request_timeout"`
 }
 
-// Model maps a client-facing model name to an upstream provider and model.
+// Model maps a client-facing model name to an ordered chain of upstream
+// targets. Targets[0] is the primary; the rest are tried in order when the
+// gateway fails over.
 type Model struct {
-	Name          string `yaml:"name"`
-	Provider      string `yaml:"provider"`
-	UpstreamModel string `yaml:"upstream_model"`
+	Name    string   `yaml:"name"`
+	Targets []Target `yaml:"targets"`
 	// DefaultMaxTokens is used when the client omits max_tokens. Anthropic
 	// requires it. Zero means "use Defaults.MaxTokens".
 	DefaultMaxTokens int `yaml:"default_max_tokens"`
+}
+
+// Target is one (provider, upstream model) pair in a model's chain.
+type Target struct {
+	Provider      string `yaml:"provider"`
+	UpstreamModel string `yaml:"upstream_model"`
+	// CrossModel declares that this target serves a different model than the
+	// primary. It is required whenever UpstreamModel differs from
+	// Targets[0].UpstreamModel, and a response served by such a target
+	// reports UpstreamModel in its model field instead of the requested name.
+	CrossModel bool `yaml:"cross_model"`
 }
 
 // Defaults are fallbacks applied to models and keys that don't set their own.
@@ -156,8 +171,9 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 		case ProviderAnthropic:
 		case "":
 			errs = append(errs, fmt.Errorf("%s: type is required", where))
+		case ProviderOpenAI:
 		default:
-			errs = append(errs, fmt.Errorf("%s: unknown type %q (supported: %s)", where, p.Type, ProviderAnthropic))
+			errs = append(errs, fmt.Errorf("%s: unknown type %q (supported: %s, %s)", where, p.Type, ProviderAnthropic, ProviderOpenAI))
 		}
 		if u, err := url.Parse(p.BaseURL); err != nil || u.Scheme == "" || u.Host == "" {
 			errs = append(errs, fmt.Errorf("%s: base_url %q must be an absolute http(s) URL", where, p.BaseURL))
@@ -191,14 +207,7 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 			errs = append(errs, fmt.Errorf("%s: duplicate name", where))
 			continue
 		}
-		if m.Provider == "" {
-			errs = append(errs, fmt.Errorf("%s: provider is required", where))
-		} else if _, ok := cfg.Providers[m.Provider]; !ok {
-			errs = append(errs, fmt.Errorf("%s: provider %q is not defined", where, m.Provider))
-		}
-		if m.UpstreamModel == "" {
-			errs = append(errs, fmt.Errorf("%s: upstream_model is required", where))
-		}
+		errs = append(errs, validateTargets(where, m.Targets, cfg.Providers)...)
 		if m.DefaultMaxTokens < 0 {
 			errs = append(errs, fmt.Errorf("%s: default_max_tokens must be positive", where))
 		} else if m.DefaultMaxTokens == 0 {
@@ -217,6 +226,42 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 		return nil, fmt.Errorf("config: %w", errors.Join(errs...))
 	}
 	return cfg, nil
+}
+
+// validateTargets checks a model's chain. "Same model" means the literal
+// same upstream identifier: a target that names a different upstream_model
+// than the primary must say so with cross_model, so a client can never be
+// silently served a model it didn't ask for.
+func validateTargets(where string, targets []Target, providers map[string]Provider) []error {
+	var errs []error
+	if len(targets) == 0 {
+		return []error{fmt.Errorf("%s: at least one target is required", where)}
+	}
+	seen := make(map[[2]string]bool, len(targets))
+	for i, t := range targets {
+		twhere := fmt.Sprintf("%s: targets[%d]", where, i)
+		if t.Provider == "" {
+			errs = append(errs, fmt.Errorf("%s: provider is required", twhere))
+		} else if _, ok := providers[t.Provider]; !ok {
+			errs = append(errs, fmt.Errorf("%s: provider %q is not defined", twhere, t.Provider))
+		}
+		if t.UpstreamModel == "" {
+			errs = append(errs, fmt.Errorf("%s: upstream_model is required", twhere))
+		}
+		key := [2]string{t.Provider, t.UpstreamModel}
+		if seen[key] {
+			errs = append(errs, fmt.Errorf("%s: duplicate target %s/%s", twhere, t.Provider, t.UpstreamModel))
+		}
+		seen[key] = true
+		switch {
+		case i == 0 && t.CrossModel:
+			errs = append(errs, fmt.Errorf("%s: cross_model is not allowed on the primary target", twhere))
+		case i > 0 && !t.CrossModel && t.UpstreamModel != targets[0].UpstreamModel:
+			errs = append(errs, fmt.Errorf("%s: upstream_model %q differs from the primary %q; set cross_model: true to allow failover to a different model",
+				twhere, t.UpstreamModel, targets[0].UpstreamModel))
+		}
+	}
+	return errs
 }
 
 func serverFromEnv(lookupEnv func(string) (string, bool)) (Server, error) {

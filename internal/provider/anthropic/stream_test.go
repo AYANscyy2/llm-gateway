@@ -39,6 +39,7 @@ func newTestStream(input string, includeUsage bool) *stream {
 		cancel:       cancel,
 		model:        "client-model",
 		includeUsage: includeUsage,
+		idle:         provider.NewIdleTimer(0, cancel),
 		now:          func() time.Time { return time.Unix(1700000000, 0) },
 	}
 }
@@ -161,16 +162,16 @@ func TestStreamTranslate(t *testing.T) {
 func TestStreamIdleTimeout(t *testing.T) {
 	pr, pw := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &stream{
-		body: pr, reader: sse.NewReader(pr), cancel: cancel, model: "m", idle: 50 * time.Millisecond,
-		now: time.Now,
-	}
 	// Simulate net/http: the body read fails once the context is cancelled.
 	go func() {
 		<-ctx.Done()
 		pw.CloseWithError(context.Canceled)
 	}()
-	s.armIdle()
+	s := &stream{
+		body: pr, reader: sse.NewReader(pr), cancel: cancel, model: "m",
+		idle: provider.NewIdleTimer(50*time.Millisecond, cancel),
+		now:  time.Now,
+	}
 	_, err := s.Next()
 	if !errors.Is(err, provider.ErrUpstreamTimeout) {
 		t.Fatalf("err = %v, want ErrUpstreamTimeout", err)

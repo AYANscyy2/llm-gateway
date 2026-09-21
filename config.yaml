@@ -9,18 +9,36 @@ defaults:
   rpm: 60
   tpm: 100000
 
+# type: anthropic speaks the Messages API; type: openai speaks the Chat
+# Completions API (OpenAI, vLLM, ...). The mock serves both.
 providers:
+  - name: openai-mock
+    type: openai
+    base_url: http://mockprovider:9090
+    api_key_env: OPENAI_API_KEY
+    request_timeout: 60s
   - name: anthropic-mock
     type: anthropic
     base_url: http://mockprovider:9090
     api_key_env: ANTHROPIC_API_KEY
     request_timeout: 60s
 
+# Each model is an ordered chain of targets; targets[0] is the primary.
+# A target whose upstream_model differs from the primary's must declare
+# cross_model: true, and responses it serves report that upstream_model in
+# the `model` field. Same-model targets are interchangeable and invisible.
 models:
   - name: gpt-4o-mini
-    provider: anthropic-mock
-    upstream_model: claude-haiku-4-5-20251001
-  - name: gpt-4o
-    provider: anthropic-mock
-    upstream_model: claude-sonnet-5
+    targets:
+      - provider: openai-mock
+        upstream_model: gpt-4o-mini
+      - provider: anthropic-mock
+        upstream_model: claude-haiku-4-5-20251001
+        cross_model: true
+  - name: claude-sonnet-5
     default_max_tokens: 4096
+    targets:
+      - provider: anthropic-mock
+        upstream_model: claude-sonnet-5
+      - provider: openai-mock
+        upstream_model: claude-sonnet-5

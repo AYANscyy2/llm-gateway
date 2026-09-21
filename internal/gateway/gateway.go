@@ -26,12 +26,40 @@ import (
 
 const maxBodyBytes = 4 << 20
 
-// Route is one resolved model: which provider and what to call it upstream.
+// Route is one resolved model: an ordered chain of targets plus the
+// model-level defaults. Targets[0] is the primary.
 type Route struct {
-	Provider         provider.Provider
-	ProviderName     string
-	UpstreamModel    string
+	Targets          []Target
 	DefaultMaxTokens int
+}
+
+// Target is one upstream that can serve a route.
+type Target struct {
+	Provider      provider.Provider
+	ProviderName  string
+	UpstreamModel string
+	// CrossModel targets serve a different model than the client asked
+	// for; responses from them report UpstreamModel in the model field.
+	CrossModel bool
+}
+
+// servedModel is the name a response from t carries. Adapters echo
+// req.Model, so the gateway hands each attempt a copy of the request
+// with the served name filled in (see attemptRequest).
+func (t Target) servedModel(requested string) string {
+	if t.CrossModel {
+		return t.UpstreamModel
+	}
+	return requested
+}
+
+// attemptRequest is the per-attempt copy of the client's request. Each
+// attempt marshals its own body from this struct, so nothing downstream
+// ever holds a consumed io.Reader.
+func attemptRequest(t Target, req *openai.ChatRequest) *openai.ChatRequest {
+	cp := *req
+	cp.Model = t.servedModel(req.Model)
+	return &cp
 }
 
 // Deps are the shared collaborators. Keys and Usage are interfaces so
@@ -61,11 +89,15 @@ func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, 
 	}
 	routes := make(map[string]Route, len(cfg.Models))
 	for name, m := range cfg.Models {
-		p, ok := providers[m.Provider]
-		if !ok {
-			return nil, fmt.Errorf("gateway: model %q: no provider instance for %q", name, m.Provider)
+		r := Route{DefaultMaxTokens: m.DefaultMaxTokens, Targets: make([]Target, 0, len(m.Targets))}
+		for _, t := range m.Targets {
+			p, ok := providers[t.Provider]
+			if !ok {
+				return nil, fmt.Errorf("gateway: model %q: no provider instance for %q", name, t.Provider)
+			}
+			r.Targets = append(r.Targets, Target{Provider: p, ProviderName: t.Provider, UpstreamModel: t.UpstreamModel, CrossModel: t.CrossModel})
 		}
-		routes[name] = Route{Provider: p, ProviderName: m.Provider, UpstreamModel: m.UpstreamModel, DefaultMaxTokens: m.DefaultMaxTokens}
+		routes[name] = r
 	}
 	return &Gateway{
 		routes: routes, deps: deps, logger: logger, writeTimeout: cfg.Server.WriteTimeout,
@@ -119,7 +151,11 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		d := route.DefaultMaxTokens
 		req.MaxTokens = &d
 	}
-	ev := g.newEvent(ctx, route, req)
+	// Only the primary is dispatched until failover lands; the chain is
+	// resolved and validated so config and routing already have their
+	// final shape.
+	target := route.Targets[0]
+	ev := g.newEvent(ctx, target, req)
 	// Rate limiting sits here, after auth and before any upstream call. It
 	// needs the decoded body (prompt size, effective max_tokens), which is
 	// why it is not a middleware.
@@ -127,12 +163,13 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	setAttemptHeaders(w.Header(), target, 1)
 	if req.Stream {
-		g.streamCompletion(ctx, w, route, req, start, ev, res)
+		g.streamCompletion(ctx, w, target, req, start, ev, res)
 		return
 	}
 
-	resp, err := route.Provider.ChatCompletion(ctx, route.UpstreamModel, req)
+	resp, err := target.Provider.ChatCompletion(ctx, target.UpstreamModel, attemptRequest(target, req))
 	if err != nil {
 		g.writeProviderError(ctx, w, err)
 		g.recordFailure(ctx, ev, err, start, res)
@@ -151,6 +188,14 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.LatencyMS = int(time.Since(start).Milliseconds())
 	g.record(ctx, ev, res)
+}
+
+// setAttemptHeaders exposes which upstream served the request and how
+// many attempts it took, on every response including errors. They are set
+// before dispatch so they precede the SSE commit point.
+func setAttemptHeaders(h http.Header, t Target, attempts int) {
+	h.Set("x-llmgw-provider", t.ProviderName)
+	h.Set("x-llmgw-attempts", strconv.Itoa(attempts))
 }
 
 // reserve admits the request on the key's RPM and TPM buckets. The token
@@ -248,12 +293,12 @@ func retryAfterSeconds(d time.Duration) int {
 }
 
 // newEvent seeds the usage row with what's known before calling upstream.
-func (g *Gateway) newEvent(ctx context.Context, route Route, req *openai.ChatRequest) usage.Event {
+func (g *Gateway) newEvent(ctx context.Context, t Target, req *openai.ChatRequest) usage.Event {
 	ev := usage.Event{
 		RequestID:     middleware.RequestIDFrom(ctx),
 		Model:         req.Model,
-		UpstreamModel: route.UpstreamModel,
-		Provider:      route.ProviderName,
+		UpstreamModel: t.UpstreamModel,
+		Provider:      t.ProviderName,
 		Stream:        req.Stream,
 	}
 	if k, ok := auth.KeyFrom(ctx); ok {

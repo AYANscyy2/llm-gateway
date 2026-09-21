@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"llmgw/internal/openai"
 )
@@ -77,6 +78,8 @@ func (e *UnsupportedParamError) Error() string {
 type UpstreamError struct {
 	Status    int
 	Retryable bool
+	// RetryAfter is the upstream's Retry-After hint, 0 when absent.
+	RetryAfter time.Duration
 	// Message is the upstream's own error text, safe to log but not
 	// necessarily safe to forward verbatim.
 	Message string

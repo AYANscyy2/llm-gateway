@@ -25,6 +25,7 @@ import (
 	"llmgw/internal/middleware"
 	"llmgw/internal/provider"
 	"llmgw/internal/provider/anthropic"
+	"llmgw/internal/provider/openaicompat"
 	"llmgw/internal/ratelimit"
 	"llmgw/internal/server"
 	"llmgw/internal/store"
@@ -92,6 +93,8 @@ func serve() error {
 		switch p.Type {
 		case config.ProviderAnthropic:
 			providers[name] = anthropic.New(p.BaseURL, p.APIKey, p.RequestTimeout)
+		case config.ProviderOpenAI:
+			providers[name] = openaicompat.New(p.BaseURL, p.APIKey, p.RequestTimeout)
 		default:
 			// Unreachable after config validation; kept so a new type can't
 			// be half-wired silently.

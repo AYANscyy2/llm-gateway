@@ -128,3 +128,15 @@ index, benchmarks committed; janitor `Run(ctx)` owned by main. Limits in
 `api_keys` (NULL → config defaults), read per request, no cache. 429 with
 `Retry-After` + `x-ratelimit-*`; oversized → 400. Single replica; Redis
 GCRA is the multi-replica plan. Details: DECISIONS #14–#17.
+
+### Phase 5a (approved 2026-09-22)
+`internal/provider/openaicompat` (OpenAI-compatible upstream, rename not
+translation; forces `include_usage` upstream). Shared
+`provider.{ClassifyTransportError,ParseRetryAfter,IdleTimer}`;
+`UpstreamError.RetryAfter`. `models[].targets` ordered chain; a target
+with a different `upstream_model` must set `cross_model: true` and then
+reports it in `model`. Adapters echo `req.Model`; the gateway clones the
+request per attempt with the served name. `x-llmgw-provider` /
+`x-llmgw-attempts` on every response. Only `targets[0]` dispatched until
+5b (retry/failover/commit point) and 5c (breaker). Details: DECISIONS
+#18–#19.

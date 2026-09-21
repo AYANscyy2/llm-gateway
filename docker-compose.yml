@@ -44,6 +44,7 @@ services:
       LLMGW_WRITE_TIMEOUT: 30s
       LLMGW_DATABASE_URL: postgres://llmgw:llmgw@postgres:5432/llmgw?sslmode=disable
       ANTHROPIC_API_KEY: mock-key
+      OPENAI_API_KEY: mock-key
     volumes:
       - ./config.yaml:/etc/llmgw/config.yaml:ro
     ports:

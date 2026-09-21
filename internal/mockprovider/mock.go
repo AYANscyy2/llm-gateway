@@ -1,7 +1,8 @@
 // Package mockprovider is a deterministic stand-in for upstream LLM APIs.
 // Behavior is controlled per request via X-Mock-* headers (or the same
 // names as query params) so tests can drive every branch without timing
-// luck. Phase 1 speaks the Anthropic Messages API, non-streaming only.
+// luck. It speaks the Anthropic Messages API (/v1/messages) and the OpenAI
+// Chat Completions API (/v1/chat/completions), streaming and not.
 package mockprovider
 
 import (
@@ -54,7 +55,25 @@ func (m *Mock) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("POST /v1/messages", m.anthropicMessages)
+	mux.HandleFunc("POST /v1/chat/completions", m.openaiChatCompletions)
 	return mux
+}
+
+// waitLatency sleeps d unless the client goes away first, in which case
+// it reports the cancellation and returns false. Honoring cancellation
+// keeps a gateway timeout test from leaving the handler asleep past the
+// test's end.
+func (m *Mock) waitLatency(r *http.Request, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	select {
+	case <-time.After(d):
+		return true
+	case <-r.Context().Done():
+		m.cancelled(r)
+		return false
+	}
 }
 
 func (m *Mock) cancelled(r *http.Request) {
@@ -206,15 +225,8 @@ func (m *Mock) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if c.latency > 0 {
-		// Honor client cancellation so a gateway timeout test doesn't leave
-		// the mock handler sleeping past the test's end.
-		select {
-		case <-time.After(c.latency):
-		case <-r.Context().Done():
-			m.cancelled(r)
-			return
-		}
+	if !m.waitLatency(r, c.latency) {
+		return
 	}
 
 	if c.status != 0 {
