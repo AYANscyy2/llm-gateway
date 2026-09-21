@@ -95,3 +95,10 @@ scale" section.
 
 ## Approved decisions
 (Append the package layout and key decisions here once approved.)
+### Phase 1 (approved 2026-09-21)
+Layout: `cmd/{llmgw,mockprovider}`, `internal/{config,openai,provider,provider/anthropic,gateway,middleware,server,mockprovider,testutil}`.
+Canonical internal type = OpenAI wire shape; adapters translate at the edge.
+Unsupported params → 400, never dropped. Upstream errors mapped in one place
+(`gateway.writeProviderError`), never proxied verbatim. Leak check is stdlib
+(`testutil.NoLeaks`). Shutdown = drain, then cancel in-flight via BaseContext.
+Details: docs/DECISIONS.md #1–#5.

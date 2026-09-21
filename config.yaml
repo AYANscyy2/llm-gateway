@@ -1,0 +1,20 @@
+# Provider/model topology. Operational settings come from env:
+#   LLMGW_ADDR (default :8080), LLMGW_DRAIN_TIMEOUT (default 10s), LLMGW_CONFIG (default ./config.yaml)
+defaults:
+  max_tokens: 1024
+
+providers:
+  - name: anthropic-mock
+    type: anthropic
+    base_url: http://mockprovider:9090
+    api_key_env: ANTHROPIC_API_KEY
+    request_timeout: 60s
+
+models:
+  - name: gpt-4o-mini
+    provider: anthropic-mock
+    upstream_model: claude-haiku-4-5-20251001
+  - name: gpt-4o
+    provider: anthropic-mock
+    upstream_model: claude-sonnet-5
+    default_max_tokens: 4096

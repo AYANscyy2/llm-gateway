@@ -1,0 +1,39 @@
+services:
+  mockprovider:
+    build:
+      context: .
+      args:
+        CMD: mockprovider
+    environment:
+      MOCK_ADDR: ":9090"
+    ports:
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  gateway:
+    build:
+      context: .
+      args:
+        CMD: llmgw
+    environment:
+      LLMGW_ADDR: ":8080"
+      LLMGW_CONFIG: /etc/llmgw/config.yaml
+      LLMGW_DRAIN_TIMEOUT: 10s
+      ANTHROPIC_API_KEY: mock-key
+    volumes:
+      - ./config.yaml:/etc/llmgw/config.yaml:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      mockprovider:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    stop_grace_period: 15s

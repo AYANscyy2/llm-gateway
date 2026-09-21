@@ -1,0 +1,311 @@
+package gateway_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"llmgw/internal/config"
+	"llmgw/internal/gateway"
+	"llmgw/internal/middleware"
+	"llmgw/internal/mockprovider"
+	"llmgw/internal/openai"
+	"llmgw/internal/provider"
+	"llmgw/internal/provider/anthropic"
+	"llmgw/internal/testutil"
+)
+
+// harness hosts the gateway and the mock in-process. Mock behavior is set
+// per test case by injecting X-Mock-* headers on the way in, since the
+// gateway (correctly) doesn't forward client headers upstream.
+type harness struct {
+	gw   *httptest.Server
+	mock *httptest.Server
+	logs *bytes.Buffer
+
+	mu       sync.Mutex
+	mockHdrs map[string]string
+}
+
+func newHarness(t *testing.T, apiKey string, timeout time.Duration) *harness {
+	t.Helper()
+	h := &harness{logs: &bytes.Buffer{}}
+	inner := mockprovider.Handler()
+	h.mock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		for k, v := range h.mockHdrs {
+			r.Header.Set(k, v)
+		}
+		h.mu.Unlock()
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(h.mock.Close)
+
+	cfg, err := config.Parse([]byte(`
+providers:
+  - name: mock
+    type: anthropic
+    base_url: `+h.mock.URL+`
+    api_key_env: KEY
+models:
+  - name: gpt-test
+    provider: mock
+    upstream_model: claude-mock
+    default_max_tokens: 77
+`), keyOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(middleware.NewLogHandler(slog.NewJSONHandler(h.logs, nil)))
+	providers := map[string]provider.Provider{
+		"mock": anthropic.New(h.mock.URL, apiKey, timeout),
+	}
+	gw, err := gateway.New(cfg, providers, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.gw = httptest.NewServer(gw.Handler())
+	t.Cleanup(h.gw.Close)
+	return h
+}
+
+// keyOnly satisfies the config's api_key_env lookup and nothing else.
+func keyOnly(k string) (string, bool) {
+	if k == "KEY" || k == "K" {
+		return "env-key", true
+	}
+	return "", false
+}
+
+func (h *harness) setMock(hdrs map[string]string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.mockHdrs = hdrs
+}
+
+func (h *harness) post(t *testing.T, body string, hdrs map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, h.gw.URL+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range hdrs {
+		req.Header.Set(k, v)
+	}
+	resp, err := h.gw.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp, raw
+}
+
+const okReq = `{"model":"gpt-test","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi there"}]}`
+
+func TestChatCompletions(t *testing.T) {
+	testutil.NoLeaks(t)
+	h := newHarness(t, "k", 2*time.Second)
+
+	cases := []struct {
+		name       string
+		body       string
+		mock       map[string]string
+		wantStatus int
+		wantType   string // error.type when wantStatus != 200
+		wantParam  string
+		wantCode   string
+		wantFinish string
+		wantUsage  openai.Usage
+	}{
+		{
+			name: "happy path", body: okReq, wantStatus: 200, wantFinish: "stop",
+			wantUsage: openai.Usage{PromptTokens: 4, CompletionTokens: 8, TotalTokens: 12},
+		},
+		{
+			name: "max_tokens finish reason", body: okReq,
+			mock:       map[string]string{mockprovider.HeaderStopReason: "max_tokens", mockprovider.HeaderOutputTokens: "2"},
+			wantStatus: 200, wantFinish: "length",
+			wantUsage: openai.Usage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
+		},
+		{
+			name: "stop sequence finish reason", body: okReq,
+			mock:       map[string]string{mockprovider.HeaderStopReason: "stop_sequence"},
+			wantStatus: 200, wantFinish: "stop",
+			wantUsage: openai.Usage{PromptTokens: 4, CompletionTokens: 8, TotalTokens: 12},
+		},
+		{name: "unknown model", body: `{"model":"nope","messages":[{"role":"user","content":"x"}]}`, wantStatus: 404, wantType: openai.ErrTypeNotFound, wantParam: "model", wantCode: "model_not_found"},
+		{name: "missing model", body: `{"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "model"},
+		{name: "malformed json", body: `{"model":`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest},
+		{name: "unsupported param tools", body: `{"model":"gpt-test","tools":[{"type":"function"}],"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "tools", wantCode: "unsupported_parameter"},
+		{name: "unsupported param stream", body: `{"model":"gpt-test","stream":true,"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "stream"},
+		{name: "unsupported n=2", body: `{"model":"gpt-test","n":2,"messages":[{"role":"user","content":"x"}]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "n"},
+		{name: "empty messages", body: `{"model":"gpt-test","messages":[]}`, wantStatus: 400, wantType: openai.ErrTypeInvalidRequest, wantParam: "messages"},
+		{name: "upstream 429", body: okReq, mock: map[string]string{mockprovider.HeaderStatus: "429"}, wantStatus: 429, wantType: openai.ErrTypeRateLimit, wantCode: "rate_limit_exceeded"},
+		{name: "upstream 500", body: okReq, mock: map[string]string{mockprovider.HeaderStatus: "500"}, wantStatus: 502, wantType: openai.ErrTypeAPI, wantCode: "upstream_error"},
+		{name: "upstream 503", body: okReq, mock: map[string]string{mockprovider.HeaderStatus: "503"}, wantStatus: 502, wantType: openai.ErrTypeAPI, wantCode: "upstream_error"},
+		{name: "upstream 529 overloaded", body: okReq, mock: map[string]string{mockprovider.HeaderStatus: "529"}, wantStatus: 502, wantType: openai.ErrTypeAPI, wantCode: "upstream_error"},
+		{name: "upstream 400 is our bug", body: okReq, mock: map[string]string{mockprovider.HeaderStatus: "400"}, wantStatus: 502, wantType: openai.ErrTypeAPI, wantCode: "upstream_bad_request"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h.setMock(tc.mock)
+			resp, raw := h.post(t, tc.body, map[string]string{middleware.HeaderRequestID: "rid-" + tc.name})
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status %d, want %d: %s", resp.StatusCode, tc.wantStatus, raw)
+			}
+			if got := resp.Header.Get(middleware.HeaderRequestID); got != "rid-"+tc.name {
+				t.Errorf("X-Request-ID = %q, want echoed", got)
+			}
+			if tc.wantStatus != 200 {
+				var e openai.ErrorBody
+				if err := json.Unmarshal(raw, &e); err != nil || e.Error.Message == "" {
+					t.Fatalf("not an OpenAI error body: %s", raw)
+				}
+				if e.Error.Type != tc.wantType {
+					t.Errorf("error.type = %q, want %q", e.Error.Type, tc.wantType)
+				}
+				if tc.wantParam != "" && (e.Error.Param == nil || *e.Error.Param != tc.wantParam) {
+					t.Errorf("error.param = %v, want %q", e.Error.Param, tc.wantParam)
+				}
+				if tc.wantCode != "" && (e.Error.Code == nil || *e.Error.Code != tc.wantCode) {
+					t.Errorf("error.code = %v, want %q", e.Error.Code, tc.wantCode)
+				}
+				return
+			}
+			var cr openai.ChatResponse
+			if err := json.Unmarshal(raw, &cr); err != nil {
+				t.Fatalf("bad response: %v: %s", err, raw)
+			}
+			if cr.Object != "chat.completion" || cr.Model != "gpt-test" || !strings.HasPrefix(cr.ID, "chatcmpl-") || cr.Created == 0 {
+				t.Errorf("envelope = %+v", cr)
+			}
+			if len(cr.Choices) != 1 || cr.Choices[0].FinishReason != tc.wantFinish || cr.Choices[0].Message.Role != "assistant" {
+				t.Errorf("choices = %+v, want finish %q", cr.Choices, tc.wantFinish)
+			}
+			if cr.Usage != tc.wantUsage {
+				t.Errorf("usage = %+v, want %+v", cr.Usage, tc.wantUsage)
+			}
+		})
+	}
+}
+
+func TestRequestIDGeneratedAndLogged(t *testing.T) {
+	testutil.NoLeaks(t)
+	h := newHarness(t, "k", 2*time.Second)
+	resp, _ := h.post(t, okReq, nil)
+	id := resp.Header.Get(middleware.HeaderRequestID)
+	if len(id) != 32 {
+		t.Fatalf("generated id = %q, want 32 hex chars", id)
+	}
+	for _, line := range bytes.Split(bytes.TrimSpace(h.logs.Bytes()), []byte("\n")) {
+		var rec map[string]any
+		if err := json.Unmarshal(line, &rec); err != nil {
+			t.Fatalf("bad log line %s", line)
+		}
+		if rec["request_id"] != id {
+			t.Errorf("log line without request_id %q: %s", id, line)
+		}
+	}
+}
+
+func TestDefaultMaxTokensApplied(t *testing.T) {
+	testutil.NoLeaks(t)
+	var seen int
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		seen = req.MaxTokens
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	defer mock.Close()
+
+	cfg, err := config.Parse([]byte("providers:\n  - {name: m, type: anthropic, base_url: "+mock.URL+", api_key_env: K}\nmodels:\n  - {name: x, provider: m, upstream_model: u, default_max_tokens: 77}\n"),
+		keyOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, err := gateway.New(cfg, map[string]provider.Provider{"m": anthropic.New(mock.URL, "k", time.Second)}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	gw.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"x","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if seen != 77 {
+		t.Fatalf("upstream max_tokens = %d, want 77 from config", seen)
+	}
+}
+
+func TestUpstreamTimeout(t *testing.T) {
+	testutil.NoLeaks(t)
+	h := newHarness(t, "k", 150*time.Millisecond)
+	h.setMock(map[string]string{mockprovider.HeaderLatency: "5s"})
+	start := time.Now()
+	resp, raw := h.post(t, okReq, nil)
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("status %d, want 504: %s", resp.StatusCode, raw)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("took %v; deadline not enforced", el)
+	}
+	var e openai.ErrorBody
+	_ = json.Unmarshal(raw, &e)
+	if e.Error.Type != openai.ErrTypeTimeout {
+		t.Errorf("error.type = %q", e.Error.Type)
+	}
+}
+
+func TestUpstreamUnavailable(t *testing.T) {
+	testutil.NoLeaks(t)
+	h := newHarness(t, "k", time.Second)
+	h.mock.Close() // nothing listening any more
+	resp, raw := h.post(t, okReq, nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502: %s", resp.StatusCode, raw)
+	}
+	var e openai.ErrorBody
+	_ = json.Unmarshal(raw, &e)
+	if e.Error.Code == nil || *e.Error.Code != "upstream_unavailable" {
+		t.Errorf("error = %+v", e.Error)
+	}
+}
+
+func TestUpstreamAuthFailureIsNot401(t *testing.T) {
+	testutil.NoLeaks(t)
+	h := newHarness(t, "", time.Second) // empty key → mock answers 401
+	resp, raw := h.post(t, okReq, nil)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500: %s", resp.StatusCode, raw)
+	}
+	if !bytes.Contains(h.logs.Bytes(), []byte("upstream status 401")) {
+		t.Errorf("expected upstream 401 in logs, got: %s", h.logs)
+	}
+}
+
+func TestUnknownRoute(t *testing.T) {
+	testutil.NoLeaks(t)
+	h := newHarness(t, "k", time.Second)
+	resp, err := http.Get(h.gw.URL + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var e openai.ErrorBody
+	if err := json.NewDecoder(resp.Body).Decode(&e); err != nil || resp.StatusCode != 404 {
+		t.Fatalf("status %d err %v", resp.StatusCode, err)
+	}
+}
