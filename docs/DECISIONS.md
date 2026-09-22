@@ -580,3 +580,195 @@ and the chain is per target anyway.
 **Consequences.** Only pre-commit outcomes feed the breaker; a stream
 that dies after its first token is outside the loop and not counted.
 Breaker state is per process, like the rate limiter (#14).
+
+## 24. Two cache tiers: exact hash first, embedding only on a miss (Phase 6a)
+
+**Context.** A semantic cache answers "have we seen something like this"
+with an embedding and a nearest-neighbour query. The embedding is a paid
+network call that has to complete *before* the upstream call can start,
+so a semantic-only design adds its latency and its failure modes to every
+request, including the exact repeats (retries, polling clients, test
+suites) that make up most of a cache's hits.
+
+**Decision.** `internal/cache` looks up in two tiers. The exact tier is a
+SHA-256 of the canonical request (#25) against a unique B-tree on
+`(key_id, request_hash)`: one indexed probe, no embedding. Only on an
+exact miss does the semantic tier (6b) embed and query HNSW; the vector
+computed for that lookup is carried to the async write, so a miss embeds
+exactly once. Scope is the API key: every query filters `key_id`, and an
+entry written under key A is invisible to key B (`TestCacheIsolationAcrossKeys`).
+
+The pipeline is auth → route → rate limit → cache → attempt loop. The
+cache comes *after* the limiter because the limiter is what stands
+between a client and a paid embedding call; a hit refunds the TPM
+reservation in full via the existing `Reconcile(0)` path (no tokens were
+generated) and keeps the RPM slot (the request still cost a key lookup, a
+cache query and, in 6b, an embedding). The price is that a key at its
+TPM limit gets a 429 for a request that would have hit; the alternative
+is unmetered embedding spend, which is worse.
+
+The cache never fails a request: `Lookup` swallows store errors and
+timeouts (`cache.lookup_timeout`, 200 ms) into a bypass with a reason,
+a log line and a counter, and the request goes upstream.
+
+**Rejected.** One tier where an exact repeat is "similarity = 1.0": one
+query and one code path, but the embedding provider becomes a hard
+dependency on every request. An in-process LRU for the exact tier:
+faster, but per-replica and lost on restart; the project keeps one store.
+Cache before the limiter: lets cache hits through under TPM pressure but
+also lets a key drive unmetered embedding calls.
+
+**Consequences.** `x-llmgw-cache: exact-hit | semantic-hit | miss |
+bypass` is on every `/v1/chat/completions` response (`bypass` on
+requests rejected before the cache step); hits carry
+`x-llmgw-provider: cache` and `x-llmgw-attempts: 0`. A `stream: true`
+hit is synthesized as OpenAI SSE (role chunk, content chunks split at
+whitespace near 64 bytes, finish chunk, usage chunk if requested,
+`[DONE]`) with one fresh id; a JSON hit gets a fresh `id` and `created`.
+Streams are reassembled from delivered chunks for the write, but only
+when the lookup was a miss, so an ineligible stream is never buffered.
+
+## 25. Canonical request form and what must match exactly (Phase 6a)
+
+**Context.** Two requests that mean the same thing must hash the same;
+two that would be answered differently must not. JSON gives neither for
+free: key order, whitespace, `1.0` vs `1`, `"stop": "x"` vs `["x"]`.
+
+**Decision.** The hash input is a Go struct, not the client's bytes.
+`cache.params` lists the fields that must match exactly — `model`,
+`max_tokens`, `max_completion_tokens`, `temperature`, `top_p`, `stop` —
+in fixed declaration order, and `cache.message` is `{role, content,
+name}`. `encoding/json` is deterministic here: struct fields serialize
+in declaration order, there are no maps (whose keys it would sort
+anyway), floats use the shortest round-trippable form, and the values
+come from `DecodeChatRequest`, so the client's formatting is gone before
+hashing. HTML escaping is switched off so `<` embeds as `<`. Absent and
+`null` both serialize as `null`; `"stop": []` is normalized to absent;
+`name: ""` is omitted like the wire type does. What is *not*
+normalized, on purpose: whitespace inside message content (a different
+prompt is a different prompt; the semantic tier is for near-misses) and
+absent `temperature` vs `0` (absent means "provider default", which the
+provider may change).
+
+`params_hash` covers the fields above; `request_hash` covers them plus
+the full message list, system prompt included. The embedding input (6b)
+is the same canonical message list: embedding only the last user turn
+would make "and what about Paris?" hit across unrelated conversations.
+Not hashed: `stream`/`stream_options` (a hit serves either), `n` (always
+1 by then), `user` (an end-user label, not a sampling parameter; scope is
+the API key). `TestParamsHashCoverage` reflects over `ChatRequest` and
+fails when a field is on neither list, so adding `tools` or
+`response_format` later forces the decision.
+
+`tools`, `tool_choice` and `response_format` are still rejected at
+decode (#2), so no `allow_tool_calls` route option exists: it would be
+dead config.
+
+Eligibility is two explicit tables (`cache.Eligible`, `cache.Writable`).
+Lookup-side: route `cache.enabled`, `x-llmgw-cache: bypass`,
+`temperature > 0` unless `allow_nonzero_temperature`, canonical input
+longer than `cache.embedding.max_input_chars` (bypass, never truncate).
+Write-side: not served by a `cross_model` target (a hit would keep
+serving the fallback's answer under the requested name after the
+primary recovers), `finish_reason == "stop"`, status completed (no
+cancelled or errored streams), provider-reported usage on both counts,
+non-empty content. `max_tokens` is matched exactly as specified; a
+`finish_reason: stop` answer with 200 completion tokens would in fact be
+valid for any `max_tokens ≥ 200`, and relaxing that is a one-line
+predicate change if fragmentation ever matters.
+
+**Rejected.** Hashing the raw body: breaks on formatting. A
+`json.Marshal` of the whole `ChatRequest`: hashes `stream` and `user`
+and silently starts hashing any field added later.
+
+**Consequences.** Every eligibility row is a table-driven test case, and
+the bypass reason is an expvar key (`bypass.<reason>`).
+
+## 26. Writes are queued to one worker; the janitor is owned by main; costs are integer nano-USD (Phase 6a)
+
+**Context.** A cache write on the response path would add a round trip
+to every miss, and a goroutine per response has no owner. Expired rows
+need deleting. `saved_cost` needs a price, and the project had none.
+
+**Decision.** `Cache.Run(ctx)` owns two goroutines and returns only when
+both exit: a **write worker** draining a bounded channel
+(`cache.write_queue`, 1024) of upserts and hit-count increments, and an
+**expiry janitor** on a ticker (`cache.janitor_interval`, 1 m) that
+deletes `expires_at <= now` in batches of 1000 with `FOR UPDATE SKIP
+LOCKED` until a batch comes back short. Enqueue is a non-blocking send
+(`select` with `default`): a full queue drops the write, logs and counts
+it (`write_drops`), and never backs up into request handling. On
+cancellation the worker drains what was already accepted under one 5 s
+deadline. When ctx is already done, `select` picks between the ready
+cases at random, so a job taken on the queue branch is handed to the
+drain rather than run on a dead context. `main` starts `Run` beside
+`limiter.Run`, cancels both after `server.Run` returns and waits, so a
+response completed during drain still gets its write. `now` is injected
+everywhere: `expires_at > $now` in lookups, `$now` in sweeps.
+
+Pricing lives on **targets** (`targets[].pricing`, USD per million
+tokens), because that is what a provider charges; it is converted once
+at load to integer nano-USD per token (`usage.Price`), so every cost is
+an integer multiply and sums are exact. `usage_events` gains
+`cost_nanousd` (the serving target's price), `saved_cost_nanousd` (on a
+hit, the primary's price applied to the cached usage), `cache_result`,
+`cache_similarity`, and `embedding_tokens` / `embedding_cost_nanousd`
+for 6b. A hit row has `status = cache_hit`, `provider = cache`, zero
+tokens, `attempts = 0`. Counters are `expvar` (`llmgw_cache` at
+`/debug/vars`, unauthenticated like `/healthz`; an admin listener is the
+scale answer): `exact_hits`, `semantic_hits`, `misses`,
+`bypass.<reason>`, `embedding_errors`, `write_drops`, `write_errors`.
+
+**Rejected.** A goroutine per write: no owner, no bound, no drain.
+Synchronous write after `record()`: one more round trip on every miss for
+a row nobody reads until the next request. `NUMERIC` for money: exact
+too, but every read scans through `pgtype.Numeric`; float: rounding in
+sums. Prices per model rather than per target: a cross-model fallback
+has a different price.
+
+**Consequences.** A pricing-free target records cost 0. Hit counting is
+queued like any write, so `hit_count` lags by the queue. The leak check
+covers `Run` in every test that starts it.
+
+## 27. Schema: HNSW over cosine, dimension fixed in SQL, checked at startup (Phase 6a)
+
+**Context.** The semantic tier (6b) needs a vector column and an ANN
+index. The migration is static SQL, so the dimension cannot come from
+config.
+
+**Decision.** `0004_cache.sql` creates the extension and the whole
+`cache_entries` table up front, including `embedding vector(1536)`
+(`text-embedding-3-small`'s native width) and an HNSW index with
+`vector_cosine_ops`, so 6b adds no migration. `cache.embedding.dims` is
+validated at startup against `pg_attribute.atttypmod`; a mismatch is a
+startup error that says the change is a migration (an `ALTER COLUMN
+TYPE` on a populated column would rebuild the index over vectors from
+another model, so that migration must also truncate). `CHECK ((embedding
+IS NULL) = (embedding_model IS NULL))` means a vector never exists
+without the name of the model that made it; 6a rows have both NULL.
+
+HNSW rather than IVFFlat: IVFFlat partitions vectors into lists at build
+time and needs representative data to build (an index on an empty table
+is a bad one), and its recall drifts as the data drifts from the build
+distribution, which a TTL-churned cache does constantly. HNSW is an
+incrementally built graph: no training step, stable recall as rows come
+and go, logarithmic query time. Costs: slower inserts (off the hot path
+here) and roughly 3× the memory for the graph links. `m = 16,
+ef_construction = 64` are pgvector's defaults, written down so tuning in
+6b is a diff.
+
+**Rejected.** Creating the vector column in 6b: a second migration for
+one column. Dimension from config: migrations are plain SQL by project
+rule, and a per-deployment schema would be untestable.
+
+**Consequences.** Filtered ANN (a key's row buried under other keys'
+vectors in the top candidates) is 6b's problem and is planned as
+`hnsw.iterative_scan` with a bounded `max_scan_tuples`, with a recall
+test that includes a control run proving the test can fail.
+
+**Out of scope, for the "at scale" section.** Coalescing identical
+concurrent misses (singleflight lives in `golang.org/x/sync`, a
+dependency; two concurrent misses currently both go upstream and the
+last write wins). Staleness when a provider silently updates a model
+under the same name: the TTL is the only bound, and there is no signal
+to invalidate on.

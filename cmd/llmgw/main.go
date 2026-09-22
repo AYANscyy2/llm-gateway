@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"llmgw/internal/cache"
 	"llmgw/internal/config"
 	"llmgw/internal/gateway"
 	"llmgw/internal/middleware"
@@ -103,7 +104,11 @@ func serve() error {
 		}
 	}
 	limiter := ratelimit.New(ratelimit.Options{})
-	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st, Limiter: limiter, Sleeper: retry.TimerSleeper{}, Now: time.Now}, logger)
+	rc, err := newCache(context.Background(), cfg, st, logger)
+	if err != nil {
+		return err
+	}
+	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st, Limiter: limiter, Sleeper: retry.TimerSleeper{}, Now: time.Now, Cache: rc}, logger)
 	if err != nil {
 		return err
 	}
@@ -118,21 +123,57 @@ func serve() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// The limiter's janitor is owned here: it runs until the server has
-	// fully stopped (handlers may still reserve during drain) and is waited
-	// for, so the process never exits with it mid-sweep.
-	janitorCtx, stopJanitor := context.WithCancel(context.Background())
-	var janitor sync.WaitGroup
-	janitor.Add(1)
+	// The limiter's janitor and the cache's writer/janitor are owned here:
+	// they run until the server has fully stopped (handlers may still
+	// reserve, or queue a cache write, during drain) and are waited for,
+	// so the process never exits with either mid-sweep or mid-write.
+	bgCtx, stopBackground := context.WithCancel(context.Background())
+	var background sync.WaitGroup
+	background.Add(2)
 	go func() {
-		defer janitor.Done()
-		limiter.Run(janitorCtx)
+		defer background.Done()
+		limiter.Run(bgCtx)
+	}()
+	go func() {
+		defer background.Done()
+		rc.Run(bgCtx)
 	}()
 
 	err = server.Run(ctx, ln, cfg.Server.DrainTimeout, gw.Handler(), logger)
-	stopJanitor()
-	janitor.Wait()
+	stopBackground()
+	background.Wait()
 	return err
+}
+
+// newCache builds the response cache when any model enables it, after
+// checking that the configured embedding dimension matches the column
+// the migration created: a mismatch would make every vector write fail
+// later, at request time, which is the wrong time to find out.
+func newCache(ctx context.Context, cfg *config.Config, st *store.Store, logger *slog.Logger) (*cache.Cache, error) {
+	enabled := false
+	for _, m := range cfg.Models {
+		enabled = enabled || m.Cache.Enabled
+	}
+	if !enabled {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	dims, err := st.VectorDims(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if dims != cfg.Cache.Embedding.Dims {
+		return nil, fmt.Errorf("cache.embedding.dims is %d but cache_entries.embedding is vector(%d); changing the dimension is a migration",
+			cfg.Cache.Embedding.Dims, dims)
+	}
+	metrics := cache.NewMetrics()
+	metrics.Publish("llmgw_cache")
+	return cache.New(cache.Options{
+		Store: st, Now: time.Now, Logger: logger, Metrics: metrics,
+		LookupTimeout: cfg.Cache.LookupTimeout, QueueSize: cfg.Cache.WriteQueue,
+		JanitorInterval: cfg.Cache.JanitorInterval, MaxInputChars: cfg.Cache.Embedding.MaxInputChars,
+	}), nil
 }
 
 func keys(args []string) error {

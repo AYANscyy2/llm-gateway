@@ -8,8 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
+	"llmgw/internal/cache"
 	"llmgw/internal/openai"
 	"llmgw/internal/provider"
 	"llmgw/internal/ratelimit"
@@ -30,7 +32,7 @@ import (
 // an open event stream; failures are reported as an in-band error event
 // and the stream is closed without [DONE]. There is never a second
 // upstream call after commit.
-func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, route Route, req *openai.ChatRequest, start time.Time, ev event, res *ratelimit.Reservation) {
+func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, route Route, req *openai.ChatRequest, start time.Time, ev event, res *ratelimit.Reservation, lookup cache.Result) {
 	var st provider.Stream
 	var held []*openai.ChatChunk
 	out := g.attempt(ctx, route, req, func(ctx context.Context, t Target, areq *openai.ChatRequest) error {
@@ -62,8 +64,10 @@ func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, r
 	// acct collects what the usage row needs from the loop below. The
 	// deferred recordStream runs on every exit, so a client-cancelled
 	// stream reconciles its reservation just like a completed one.
-	acct := streamAccounting{}
-	defer func() { g.recordStream(ctx, ev, st, acct, start, res) }()
+	// The full text is kept only when the response could be cached; an
+	// ineligible stream is not buffered at all.
+	acct := streamAccounting{collect: lookup.Tier == cache.Miss}
+	defer func() { g.recordStream(ctx, ev, st, acct, start, res, route, lookup, out.target) }()
 
 	sw := sse.NewWriter(w, g.writeTimeout)
 	if err := sw.WriteHeader(http.StatusOK); err != nil {
@@ -161,6 +165,9 @@ type streamAccounting struct {
 	finishReason string
 	status       usage.Status
 	err          error
+	// collect keeps the delivered text in content, for the cache write.
+	collect bool
+	content strings.Builder
 }
 
 func (a *streamAccounting) observe(c *openai.ChatChunk, start time.Time) {
@@ -170,6 +177,9 @@ func (a *streamAccounting) observe(c *openai.ChatChunk, start time.Time) {
 	for _, ch := range c.Choices {
 		if ch.Delta.Content != nil {
 			a.emitted += len(*ch.Delta.Content)
+			if a.collect {
+				a.content.WriteString(*ch.Delta.Content)
+			}
 		}
 		if ch.FinishReason != nil {
 			a.finishReason = *ch.FinishReason
@@ -180,7 +190,7 @@ func (a *streamAccounting) observe(c *openai.ChatChunk, start time.Time) {
 // recordStream builds the usage row for a stream that got past the commit
 // point. Provider-reported counts win; anything the upstream never told us
 // is estimated from the text we actually delivered and flagged as such.
-func (g *Gateway) recordStream(ctx context.Context, ev event, st provider.Stream, acct streamAccounting, start time.Time, res *ratelimit.Reservation) {
+func (g *Gateway) recordStream(ctx context.Context, ev event, st provider.Stream, acct streamAccounting, start time.Time, res *ratelimit.Reservation, route Route, lookup cache.Result, t Target) {
 	var unsupported *provider.UnsupportedParamError
 	if errors.As(acct.err, &unsupported) {
 		res.Reconcile(0)
@@ -205,12 +215,25 @@ func (g *Gateway) recordStream(ctx context.Context, ev event, st provider.Stream
 		ev.Source = usage.SourceEstimated
 	}
 	ev.FinishReason = acct.finishReason
+	ev.CostNanoUSD = t.Price.Cost(ev.PromptTokens, ev.CompletionTokens)
 	ev.LatencyMS = int(time.Since(start).Milliseconds())
 	if acct.ttft > 0 {
 		ms := int(acct.ttft.Milliseconds())
 		ev.TTFTMS = &ms
 	}
 	g.record(ctx, ev, res)
+	if !acct.collect {
+		return
+	}
+	// Reassemble the completion the client saw so a later identical
+	// request, streaming or not, can be served from it.
+	content := acct.content.String()
+	resp := &openai.ChatResponse{
+		Object: "chat.completion", Model: t.servedModel(ev.Model),
+		Choices: []openai.Choice{{Message: openai.Message{Role: "assistant", Content: content}, FinishReason: ev.FinishReason}},
+		Usage:   openai.Usage{PromptTokens: ev.PromptTokens, CompletionTokens: ev.CompletionTokens, TotalTokens: ev.PromptTokens + ev.CompletionTokens},
+	}
+	g.cacheWrite(ctx, route, lookup, t, ev, resp, content)
 }
 
 // writeStreamError emits an OpenAI-shaped error as an SSE event. The HTTP

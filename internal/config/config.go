@@ -8,6 +8,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"llmgw/internal/usage"
 )
 
 // ProviderType identifies which wire protocol a provider speaks.
@@ -47,7 +50,8 @@ type Model struct {
 	Targets []Target `yaml:"targets"`
 	// DefaultMaxTokens is used when the client omits max_tokens. Anthropic
 	// requires it. Zero means "use Defaults.MaxTokens".
-	DefaultMaxTokens int `yaml:"default_max_tokens"`
+	DefaultMaxTokens int        `yaml:"default_max_tokens"`
+	Cache            ModelCache `yaml:"cache"`
 }
 
 // Target is one (provider, upstream model) pair in a model's chain.
@@ -59,6 +63,72 @@ type Target struct {
 	// Targets[0].UpstreamModel, and a response served by such a target
 	// reports UpstreamModel in its model field instead of the requested name.
 	CrossModel bool `yaml:"cross_model"`
+	// Pricing is what this target charges; omitted means costs record as 0.
+	Pricing Pricing `yaml:"pricing"`
+}
+
+// Pricing is a provider's list price in USD per million tokens. It is
+// converted once, at load, to integer nano-USD per token (Price) so that
+// every cost computed afterwards is an exact integer multiply.
+type Pricing struct {
+	InputPerMillionUSD  float64 `yaml:"input_per_million_usd"`
+	OutputPerMillionUSD float64 `yaml:"output_per_million_usd"`
+}
+
+// Price converts to nano-USD per token. $1 per million tokens is 1000
+// nano-USD per token, so prices quoted to three decimal places of a
+// dollar-per-million (every real list price) convert without rounding.
+func (p Pricing) Price() usage.Price {
+	return usage.Price{
+		InputNanoUSD:  int64(math.Round(p.InputPerMillionUSD * 1000)),
+		OutputNanoUSD: int64(math.Round(p.OutputPerMillionUSD * 1000)),
+	}
+}
+
+// ModelCache is a model's response-cache policy. Caching is off unless
+// Enabled is set.
+type ModelCache struct {
+	Enabled bool `yaml:"enabled"`
+	// Threshold is the minimum cosine similarity for a semantic hit.
+	Threshold float64 `yaml:"threshold"`
+	// TTL is how long an entry is served after it was written.
+	TTL time.Duration `yaml:"ttl"`
+	// AllowNonzeroTemperature caches requests with temperature > 0 too. Off
+	// by default: a sampled answer is one of many, and a cache would pin it.
+	AllowNonzeroTemperature bool `yaml:"allow_nonzero_temperature"`
+}
+
+// Cache holds the gateway-wide cache settings.
+type Cache struct {
+	// LookupTimeout bounds one cache lookup (exact tier query); past it the
+	// request is served from upstream.
+	LookupTimeout time.Duration `yaml:"lookup_timeout"`
+	// WriteQueue is the capacity of the async write queue; a full queue
+	// drops the write and counts it.
+	WriteQueue int `yaml:"write_queue"`
+	// JanitorInterval is how often expired entries are deleted.
+	JanitorInterval time.Duration `yaml:"janitor_interval"`
+	// Embedding configures the semantic tier. Required when any model
+	// enables the cache.
+	Embedding Embedding `yaml:"embedding"`
+}
+
+// Embedding names the model that turns requests into vectors.
+type Embedding struct {
+	// Provider must be a configured provider of type openai (the Anthropic
+	// API has no embeddings endpoint).
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+	// Dims must equal the cache table's vector column dimension; the
+	// gateway checks that at startup. Changing it is a migration.
+	Dims int `yaml:"dims"`
+	// Timeout bounds one embedding call; past it the request bypasses the
+	// semantic tier and is served from upstream.
+	Timeout time.Duration `yaml:"timeout"`
+	// MaxInputChars is the longest canonical message list that is embedded
+	// (and therefore cached); longer requests bypass, never truncate.
+	MaxInputChars int     `yaml:"max_input_chars"`
+	Pricing       Pricing `yaml:"pricing"`
 }
 
 // Defaults are fallbacks applied to models and keys that don't set their own.
@@ -95,6 +165,7 @@ type File struct {
 	Defaults  Defaults   `yaml:"defaults"`
 	Retry     Retry      `yaml:"retry"`
 	Breaker   Breaker    `yaml:"breaker"`
+	Cache     Cache      `yaml:"cache"`
 	Providers []Provider `yaml:"providers"`
 	Models    []Model    `yaml:"models"`
 }
@@ -116,6 +187,7 @@ type Config struct {
 	Defaults  Defaults
 	Retry     Retry
 	Breaker   Breaker
+	Cache     Cache
 	Providers map[string]Provider
 	Models    map[string]Model
 }
@@ -138,6 +210,16 @@ const (
 	defaultRetryRetryAfterCap = 5 * time.Second
 	defaultBreakerThreshold   = 5
 	defaultBreakerCooldown    = 30 * time.Second
+
+	defaultCacheLookupTimeout   = 200 * time.Millisecond
+	defaultCacheWriteQueue      = 1024
+	defaultCacheJanitorInterval = time.Minute
+	defaultCacheTTL             = time.Hour
+	// defaultCacheThreshold is provisional until scripts/eval-threshold has
+	// been run against a real embedding model (Phase 6b).
+	defaultCacheThreshold    = 0.95
+	defaultEmbeddingTimeout  = 2 * time.Second
+	defaultEmbeddingMaxInput = 32_000
 	// maxRetryAttempts keeps a misconfigured chain from hammering an
 	// upstream for minutes on one client request.
 	maxRetryAttempts = 10
@@ -247,6 +329,7 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 	if len(f.Models) == 0 {
 		errs = append(errs, errors.New("at least one model is required"))
 	}
+	anyCache := false
 	for i, m := range f.Models {
 		where := fmt.Sprintf("models[%d]", i)
 		if m.Name == "" {
@@ -264,8 +347,14 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 		} else if m.DefaultMaxTokens == 0 {
 			m.DefaultMaxTokens = cfg.Defaults.MaxTokens
 		}
+		errs = append(errs, validateModelCache(where, &m.Cache)...)
+		if m.Cache.Enabled {
+			anyCache = true
+		}
 		cfg.Models[m.Name] = m
 	}
+	cfg.Cache = f.Cache
+	errs = append(errs, validateCache(&cfg.Cache, anyCache, cfg.Providers)...)
 
 	srv, err := serverFromEnv(lookupEnv)
 	if err != nil {
@@ -311,6 +400,88 @@ func validateRetry(r *Retry) []error {
 	return errs
 }
 
+// validateModelCache fills a model's cache defaults.
+func validateModelCache(where string, c *ModelCache) []error {
+	var errs []error
+	switch {
+	case c.TTL == 0:
+		c.TTL = defaultCacheTTL
+	case c.TTL < 0:
+		errs = append(errs, fmt.Errorf("%s: cache.ttl must be positive", where))
+	}
+	switch {
+	case c.Threshold == 0:
+		c.Threshold = defaultCacheThreshold
+	case c.Threshold < 0 || c.Threshold > 1:
+		errs = append(errs, fmt.Errorf("%s: cache.threshold must be in (0, 1]", where))
+	}
+	return errs
+}
+
+// validateCache fills the gateway-wide cache defaults. The embedding block
+// is only required, and only validated, when some model enables caching,
+// so a deployment that never caches doesn't have to describe an embedding
+// provider it won't call.
+func validateCache(c *Cache, required bool, providers map[string]Provider) []error {
+	var errs []error
+	for _, d := range []struct {
+		name string
+		dst  *time.Duration
+		def  time.Duration
+	}{
+		{"lookup_timeout", &c.LookupTimeout, defaultCacheLookupTimeout},
+		{"janitor_interval", &c.JanitorInterval, defaultCacheJanitorInterval},
+		{"embedding.timeout", &c.Embedding.Timeout, defaultEmbeddingTimeout},
+	} {
+		switch {
+		case *d.dst == 0:
+			*d.dst = d.def
+		case *d.dst < 0:
+			errs = append(errs, fmt.Errorf("cache.%s must be positive", d.name))
+		}
+	}
+	switch {
+	case c.WriteQueue == 0:
+		c.WriteQueue = defaultCacheWriteQueue
+	case c.WriteQueue < 0:
+		errs = append(errs, errors.New("cache.write_queue must be positive"))
+	}
+	switch {
+	case c.Embedding.MaxInputChars == 0:
+		c.Embedding.MaxInputChars = defaultEmbeddingMaxInput
+	case c.Embedding.MaxInputChars < 0:
+		errs = append(errs, errors.New("cache.embedding.max_input_chars must be positive"))
+	}
+	if !required {
+		return errs
+	}
+	e := c.Embedding
+	switch p, ok := providers[e.Provider]; {
+	case e.Provider == "":
+		errs = append(errs, errors.New("cache.embedding.provider is required when a model enables cache"))
+	case !ok:
+		errs = append(errs, fmt.Errorf("cache.embedding.provider %q is not defined", e.Provider))
+	case p.Type != ProviderOpenAI:
+		errs = append(errs, fmt.Errorf("cache.embedding.provider %q must be type %s (embeddings endpoint)", e.Provider, ProviderOpenAI))
+	}
+	if e.Model == "" {
+		errs = append(errs, errors.New("cache.embedding.model is required when a model enables cache"))
+	}
+	if e.Dims <= 0 {
+		errs = append(errs, errors.New("cache.embedding.dims must be positive"))
+	}
+	errs = append(errs, validatePricing("cache.embedding.pricing", e.Pricing)...)
+	return errs
+}
+
+func validatePricing(where string, p Pricing) []error {
+	var errs []error
+	if p.InputPerMillionUSD < 0 || p.OutputPerMillionUSD < 0 {
+		errs = append(errs, fmt.Errorf("%s: prices must not be negative", where))
+	}
+	return errs
+}
+
 // validateTargets checks a model's chain. "Same model" means the literal
 // same upstream identifier: a target that names a different upstream_model
 // than the primary must say so with cross_model, so a client can never be
@@ -331,6 +502,7 @@ func validateTargets(where string, targets []Target, providers map[string]Provid
 		if t.UpstreamModel == "" {
 			errs = append(errs, fmt.Errorf("%s: upstream_model is required", twhere))
 		}
+		errs = append(errs, validatePricing(twhere+": pricing", t.Pricing)...)
 		key := [2]string{t.Provider, t.UpstreamModel}
 		if seen[key] {
 			errs = append(errs, fmt.Errorf("%s: duplicate target %s/%s", twhere, t.Provider, t.UpstreamModel))

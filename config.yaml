@@ -27,6 +27,22 @@ breaker:
   failure_threshold: 5
   cooldown: 30s
 
+# Response cache (per API key, two tiers: exact hash, then semantic).
+# Off per model unless cache.enabled is set. The embedding block names the
+# model used for the semantic tier; dims must equal the migration's
+# vector(N) column, which the gateway checks at startup.
+cache:
+  lookup_timeout: 200ms
+  write_queue: 1024
+  janitor_interval: 1m
+  embedding:
+    provider: openai-mock
+    model: text-embedding-3-small
+    dims: 1536
+    timeout: 2s
+    max_input_chars: 32000
+    pricing: {input_per_million_usd: 0.02}
+
 # type: anthropic speaks the Messages API; type: openai speaks the Chat
 # Completions API (OpenAI, vLLM, ...). The mock serves both.
 providers:
@@ -45,14 +61,23 @@ providers:
 # A target whose upstream_model differs from the primary's must declare
 # cross_model: true, and responses it serves report that upstream_model in
 # the `model` field. Same-model targets are interchangeable and invisible.
+# pricing is USD per million tokens and feeds usage_events.cost_nanousd
+# (and saved_cost_nanousd on cache hits); omitted means 0.
 models:
   - name: gpt-4o-mini
+    cache:
+      enabled: true
+      ttl: 1h
+      threshold: 0.95   # provisional until scripts/eval-threshold is run (Phase 6b)
+      allow_nonzero_temperature: false
     targets:
       - provider: openai-mock
         upstream_model: gpt-4o-mini
+        pricing: {input_per_million_usd: 0.15, output_per_million_usd: 0.60}
       - provider: anthropic-mock
         upstream_model: claude-haiku-4-5-20251001
         cross_model: true
+        pricing: {input_per_million_usd: 1.00, output_per_million_usd: 5.00}
   - name: claude-sonnet-5
     default_max_tokens: 4096
     targets:

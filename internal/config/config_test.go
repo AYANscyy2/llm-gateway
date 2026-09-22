@@ -267,3 +267,83 @@ func TestParseReportsAllErrors(t *testing.T) {
 		}
 	}
 }
+
+const cachedYAML = `
+cache:
+  embedding:
+    provider: oai
+    model: text-embedding-3-small
+    dims: 1536
+    pricing: {input_per_million_usd: 0.02}
+providers:
+  - name: oai
+    type: openai
+    base_url: http://localhost:9090
+    api_key_env: MOCK_KEY
+  - name: mock
+    type: anthropic
+    base_url: http://localhost:9090
+    api_key_env: MOCK_KEY
+models:
+  - name: gpt-4o-mini
+    cache:
+      enabled: true
+    targets:
+      - provider: oai
+        upstream_model: gpt-4o-mini
+        pricing: {input_per_million_usd: 0.15, output_per_million_usd: 0.60}
+`
+
+func TestParseCache(t *testing.T) {
+	e := env(map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"})
+	cfg, err := Parse([]byte(cachedYAML), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Cache{
+		LookupTimeout: 200 * time.Millisecond, WriteQueue: 1024, JanitorInterval: time.Minute,
+		Embedding: Embedding{Provider: "oai", Model: "text-embedding-3-small", Dims: 1536, Timeout: 2 * time.Second, MaxInputChars: 32_000, Pricing: Pricing{InputPerMillionUSD: 0.02}},
+	}
+	if cfg.Cache != want {
+		t.Errorf("cache defaults:\n got %+v\nwant %+v", cfg.Cache, want)
+	}
+	m := cfg.Models["gpt-4o-mini"]
+	if m.Cache != (ModelCache{Enabled: true, Threshold: 0.95, TTL: time.Hour}) {
+		t.Errorf("model cache defaults: %+v", m.Cache)
+	}
+	if p := m.Targets[0].Pricing.Price(); p.InputNanoUSD != 150 || p.OutputNanoUSD != 600 || p.Cost(1000, 10) != 150_000+6_000 {
+		t.Errorf("price: %+v", p)
+	}
+	if p := cfg.Cache.Embedding.Pricing.Price(); p.InputNanoUSD != 20 || p.OutputNanoUSD != 0 {
+		t.Errorf("embedding price: %+v", p)
+	}
+
+	// Without any cached model the embedding block is optional.
+	if _, err := Parse([]byte(validYAML), e); err != nil {
+		t.Errorf("no cache, no embedding block: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"embedding block required", strings.Replace(cachedYAML, "    provider: oai\n    model: text-embedding-3-small\n    dims: 1536\n", "", 1), "cache.embedding.provider is required"},
+		{"embedding provider unknown", strings.Replace(cachedYAML, "provider: oai\n    model:", "provider: nope\n    model:", 1), `cache.embedding.provider "nope" is not defined`},
+		{"embedding provider must be openai type", strings.Replace(cachedYAML, "provider: oai\n    model:", "provider: mock\n    model:", 1), `must be type openai`},
+		{"dims", strings.Replace(cachedYAML, "dims: 1536", "dims: 0", 1), "cache.embedding.dims must be positive"},
+		{"negative pricing", strings.Replace(cachedYAML, "input_per_million_usd: 0.15", "input_per_million_usd: -1", 1), "targets[0]: pricing: prices must not be negative"},
+		{"threshold range", strings.Replace(cachedYAML, "enabled: true", "enabled: true\n      threshold: 1.5", 1), "cache.threshold must be in (0, 1]"},
+		{"ttl", strings.Replace(cachedYAML, "enabled: true", "enabled: true\n      ttl: -1s", 1), "cache.ttl must be positive"},
+		{"lookup timeout", strings.Replace(cachedYAML, "cache:\n", "cache:\n  lookup_timeout: -1ms\n", 1), "cache.lookup_timeout must be positive"},
+		{"unknown cache field", strings.Replace(cachedYAML, "cache:\n", "cache:\n  ttl: 1h\n", 1), "field ttl not found"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml), e)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

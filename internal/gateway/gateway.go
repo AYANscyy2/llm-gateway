@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,12 +17,14 @@ import (
 
 	"llmgw/internal/auth"
 	"llmgw/internal/breaker"
+	"llmgw/internal/cache"
 	"llmgw/internal/config"
 	"llmgw/internal/middleware"
 	"llmgw/internal/openai"
 	"llmgw/internal/provider"
 	"llmgw/internal/ratelimit"
 	"llmgw/internal/retry"
+	"llmgw/internal/sse"
 	"llmgw/internal/store"
 	"llmgw/internal/usage"
 )
@@ -33,6 +36,7 @@ const maxBodyBytes = 4 << 20
 type Route struct {
 	Targets          []Target
 	DefaultMaxTokens int
+	Cache            cache.Policy
 }
 
 // Target is one upstream that can serve a route.
@@ -43,7 +47,9 @@ type Target struct {
 	// CrossModel targets serve a different model than the client asked
 	// for; responses from them report UpstreamModel in the model field.
 	CrossModel bool
-	breaker    *breaker.Breaker
+	// Price is what this target charges, for the usage row's cost.
+	Price   usage.Price
+	breaker *breaker.Breaker
 }
 
 // servedModel is the name a response from t carries. Adapters echo
@@ -74,8 +80,11 @@ type Deps struct {
 	Limiter *ratelimit.Limiter
 	// Sleeper waits out retry backoff; tests inject one that never sleeps.
 	Sleeper retry.Sleeper
-	// Now is the breakers' clock.
+	// Now is the breakers' and the cache's clock.
 	Now func() time.Time
+	// Cache is the response cache; nil means no cache is configured and
+	// every request is a bypass.
+	Cache *cache.Cache
 }
 
 // Gateway holds the routing table and shared dependencies.
@@ -123,7 +132,11 @@ func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, 
 				})
 				breakers[key] = b
 			}
-			r.Targets = append(r.Targets, Target{Provider: p, ProviderName: t.Provider, UpstreamModel: t.UpstreamModel, CrossModel: t.CrossModel, breaker: b})
+			r.Targets = append(r.Targets, Target{Provider: p, ProviderName: t.Provider, UpstreamModel: t.UpstreamModel, CrossModel: t.CrossModel, Price: t.Pricing.Price(), breaker: b})
+		}
+		r.Cache = cache.Policy{
+			Enabled: m.Cache.Enabled, Threshold: m.Cache.Threshold, TTL: m.Cache.TTL,
+			AllowNonzeroTemperature: m.Cache.AllowNonzeroTemperature,
 		}
 		routes[name] = r
 	}
@@ -143,6 +156,9 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	// expvar counters (cache hits/misses, Phase 7 reads them). Unauthenticated
+	// like /healthz; a real deployment would bind this to an admin listener.
+	mux.Handle("GET /debug/vars", expvar.Handler())
 	notFound := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		openai.WriteError(w, http.StatusNotFound, openai.ErrTypeInvalidRequest,
 			fmt.Sprintf("unknown route %s %s", r.Method, r.URL.Path), "", "")
@@ -159,6 +175,9 @@ func (g *Gateway) Handler() http.Handler {
 func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	start := time.Now()
+	// Every response says what the cache did; requests rejected before the
+	// cache step never consulted it.
+	w.Header().Set(cache.BypassHeader, string(cache.Bypass))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		openai.WriteError(w, http.StatusBadRequest, openai.ErrTypeInvalidRequest, "could not read request body: "+err.Error(), "", "")
@@ -192,8 +211,18 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The cache sits after the limiter so a paid embedding call (6b) and
+	// the lookup itself are always metered; RPM stays consumed on a hit,
+	// TPM is refunded in full because no tokens were generated.
+	lookup := g.deps.Cache.Lookup(ctx, ev.APIKeyID, req, route.Cache, r.Header.Get(cache.BypassHeader))
+	ev.CacheResult = string(lookup.Tier)
+	w.Header().Set(cache.BypassHeader, string(lookup.Tier))
+	if lookup.Hit() {
+		g.serveCacheHit(ctx, w, route, req, lookup, ev, start, res)
+		return
+	}
 	if req.Stream {
-		g.streamCompletion(ctx, w, route, req, start, ev, res)
+		g.streamCompletion(ctx, w, route, req, start, ev, res, lookup)
 		return
 	}
 
@@ -221,11 +250,93 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	ev.Status = usage.StatusCompleted
 	ev.Source = usage.SourceProvider
 	ev.PromptTokens, ev.CompletionTokens = resp.Usage.PromptTokens, resp.Usage.CompletionTokens
+	content := ""
 	if len(resp.Choices) > 0 {
 		ev.FinishReason = resp.Choices[0].FinishReason
+		content = resp.Choices[0].Message.Content
 	}
+	ev.CostNanoUSD = out.target.Price.Cost(ev.PromptTokens, ev.CompletionTokens)
 	ev.LatencyMS = int(time.Since(start).Milliseconds())
 	g.record(ctx, ev, res)
+	g.cacheWrite(ctx, route, lookup, out.target, ev, resp, content)
+}
+
+// cacheWrite queues the response for the cache when the lookup was a miss
+// and the outcome passes the write-side rules. It runs after record() so
+// the usage row is never delayed by the enqueue, and it never blocks.
+func (g *Gateway) cacheWrite(ctx context.Context, route Route, lookup cache.Result, t Target, ev event, resp *openai.ChatResponse, content string) {
+	if lookup.Tier != cache.Miss {
+		return
+	}
+	reason := cache.Writable(cache.Outcome{
+		CrossModel: t.CrossModel, Status: ev.Status, FinishReason: ev.FinishReason, Source: ev.Source, Content: content,
+	})
+	if reason != "" {
+		g.logger.DebugContext(ctx, "response not cached", slog.String("reason", reason))
+		return
+	}
+	now := g.deps.Now()
+	g.deps.Cache.Put(ctx, cache.Entry{
+		KeyID: ev.APIKeyID, Model: resp.Model, ParamsHash: lookup.Key.ParamsHash, RequestHash: lookup.Key.RequestHash,
+		Response: resp, Usage: resp.Usage, CreatedAt: now, ExpiresAt: now.Add(route.Cache.TTL),
+	})
+}
+
+// serveCacheHit answers from the cache on either path. The usage row is
+// a cache_hit with zero tokens and the original call's cost as saved;
+// the TPM reservation is refunded in full by record() via the zero count.
+func (g *Gateway) serveCacheHit(ctx context.Context, w http.ResponseWriter, route Route, req *openai.ChatRequest, lookup cache.Result, ev event, start time.Time, res *ratelimit.Reservation) {
+	now := g.deps.Now()
+	h := w.Header()
+	h.Set("x-llmgw-provider", "cache")
+	h.Set("x-llmgw-attempts", "0")
+	if lookup.Tier == cache.SemanticHit {
+		h.Set("x-llmgw-cache-similarity", strconv.FormatFloat(lookup.Similarity, 'f', 4, 64))
+		ev.CacheSimilarity = &lookup.Similarity
+	}
+	ev.Provider, ev.UpstreamModel = "cache", ""
+	ev.Status = usage.StatusCacheHit
+	ev.Source = usage.SourceProvider
+	ev.FinishReason = "stop"
+	if len(lookup.Entry.Response.Choices) > 0 {
+		ev.FinishReason = lookup.Entry.Response.Choices[0].FinishReason
+	}
+	ev.SavedCostNanoUSD = route.Targets[0].Price.Cost(lookup.Entry.Usage.PromptTokens, lookup.Entry.Usage.CompletionTokens)
+	defer func() {
+		ev.LatencyMS = int(time.Since(start).Milliseconds())
+		g.record(ctx, ev, res)
+	}()
+
+	if !req.Stream {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if err := json.NewEncoder(w).Encode(cache.Response(lookup.Entry, now)); err != nil {
+			g.logger.WarnContext(ctx, "write cached response", slog.String("err", err.Error()))
+		}
+		return
+	}
+	sw := sse.NewWriter(w, g.writeTimeout)
+	if err := sw.WriteHeader(http.StatusOK); err != nil {
+		g.logger.WarnContext(ctx, "stream: write headers", slog.String("err", err.Error()))
+		return
+	}
+	for _, chunk := range cache.Chunks(lookup.Entry, req.IncludeUsage(), now) {
+		b, err := json.Marshal(chunk)
+		if err != nil {
+			g.writeStreamError(ctx, sw, err)
+			return
+		}
+		if err := sw.Send(string(b)); err != nil {
+			g.logger.InfoContext(ctx, "stream: client write failed", slog.String("err", err.Error()))
+			ev.Status = usage.StatusCancelled
+			return
+		}
+	}
+	if err := sw.Done(); err != nil {
+		g.logger.WarnContext(ctx, "stream: write [DONE]", slog.String("err", err.Error()))
+	}
+	ms := int(time.Since(start).Milliseconds())
+	ev.TTFTMS = &ms
 }
 
 // setAttemptHeaders exposes which upstream served the request and how

@@ -7,11 +7,25 @@ set -euo pipefail
 GW="${GW:-http://localhost:8080}"
 COMPOSE="${COMPOSE:-docker compose}"
 
+# Breaker and limiter state is in-memory; a gateway left running from an
+# earlier run (e.g. an open breaker inside its cooldown) would change the
+# outcomes asserted below, so start from a fresh process.
+$COMPOSE restart gateway >/dev/null 2>&1 || true
+
 for _ in $(seq 1 30); do
   if curl -fsS "$GW/healthz" >/dev/null 2>&1; then break; fi
   sleep 1
 done
 curl -fsS "$GW/healthz" >/dev/null || { echo "gateway not healthy at $GW"; exit 1; }
+
+# A mock left running from an earlier run may still hold a script; an empty
+# step list replaces it.
+MOCK="${MOCK:-http://localhost:9090}"
+curl -fsS -X POST "$MOCK/mock/scripts" -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-4o-mini","steps":[]}' >/dev/null || { echo "mock not reachable at $MOCK"; exit 1; }
+
+# Rows from an earlier run would double the counts asserted below.
+$COMPOSE exec -T postgres psql -U llmgw -d llmgw -qc "DELETE FROM usage_events WHERE request_id LIKE 'smoke-%'" >/dev/null
 
 KEY=$($COMPOSE exec -T gateway /app keys create --name smoke 2>/dev/null)
 [[ "$KEY" == llmgw_* ]] || { echo "FAIL: key creation returned '$KEY'"; exit 1; }
@@ -42,6 +56,49 @@ grep -q '"finish_reason":"stop"' "$body" || { echo "FAIL: finish_reason"; exit 1
 grep -q '"model":"gpt-4o-mini"' "$body" || { echo "FAIL: response model"; exit 1; }
 grep -qi '^x-llmgw-provider: openai-mock' "$hdrs" || { echo "FAIL: gpt-4o-mini should be served by openai-mock"; exit 1; }
 grep -qi '^x-llmgw-attempts: 1' "$hdrs" || { echo "FAIL: x-llmgw-attempts"; exit 1; }
+grep -qi '^x-llmgw-cache: miss' "$hdrs" || { echo "FAIL: first request should be a cache miss"; exit 1; }
+
+# --- cache: the same request again is an exact hit served without an
+# upstream call, with a fresh id; the write is async so allow a moment ---
+first_id=$(grep -o '"id":"[^"]*"' "$body" | head -1)
+for _ in $(seq 1 20); do
+  status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
+    -H 'X-Request-ID: smoke-cache-hit' \
+    -d '{"model":"gpt-4o-mini","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hello"}],"max_tokens":16}' \
+    "$GW/v1/chat/completions")
+  if grep -qi '^x-llmgw-cache: exact-hit' "$hdrs"; then break; fi
+  sleep 0.2
+done
+echo "cache status: $status $(grep -i '^x-llmgw' "$hdrs" | tr -d '\r' | tr '\n' ' ')"
+[ "$status" = "200" ] || { echo "FAIL: cache hit expected 200"; exit 1; }
+grep -qi '^x-llmgw-cache: exact-hit' "$hdrs" || { echo "FAIL: expected an exact cache hit"; exit 1; }
+grep -qi '^x-llmgw-provider: cache' "$hdrs" || { echo "FAIL: hit should report provider cache"; exit 1; }
+grep -qi '^x-llmgw-attempts: 0' "$hdrs" || { echo "FAIL: hit should report 0 attempts"; exit 1; }
+grep -q '"finish_reason":"stop"' "$body" || { echo "FAIL: cached finish_reason"; exit 1; }
+hit_id=$(grep -o '"id":"[^"]*"' "$body" | head -1)
+[ -n "$hit_id" ] && [ "$hit_id" != "$first_id" ] || { echo "FAIL: cached response must carry a fresh id ($first_id vs $hit_id)"; exit 1; }
+# Streaming request for the same prompt is served from the same entry.
+: > "$body"
+status=$(curl -sS -N -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
+  -H 'X-Request-ID: smoke-cache-stream' \
+  -d '{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hello"}],"max_tokens":16}' \
+  "$GW/v1/chat/completions")
+[ "$status" = "200" ] || { echo "FAIL: cached stream expected 200"; exit 1; }
+grep -qi '^x-llmgw-cache: exact-hit' "$hdrs" || { echo "FAIL: stream should be a cache hit"; exit 1; }
+grep -q '"role":"assistant"' "$body" && grep -q '"finish_reason":"stop"' "$body" && tail -c 20 "$body" | grep -q '\[DONE\]' \
+  || { echo "FAIL: synthesized stream shape: $(head -c 400 "$body")"; exit 1; }
+# Bypass header is honored.
+status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" -H 'x-llmgw-cache: bypass' \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hello"}],"max_tokens":16}' "$GW/v1/chat/completions")
+grep -qi '^x-llmgw-cache: bypass' "$hdrs" || { echo "FAIL: x-llmgw-cache: bypass not honored"; exit 1; }
+curl -fsS "$GW/debug/vars" > "$body"
+grep -q '"llmgw_cache"' "$body" && grep -q '"exact_hits": [1-9]' "$body" || { echo "FAIL: /debug/vars lacks cache counters: $(head -c 300 "$body")"; exit 1; }
+rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+  "SELECT count(*) FROM usage_events WHERE request_id='smoke-cache-hit' AND status='cache_hit' AND cache_result='exact-hit' AND provider='cache' AND prompt_tokens=0 AND completion_tokens=0 AND cost_nanousd=0 AND saved_cost_nanousd>0 AND attempts=0")
+[ "$rows" = "1" ] || { echo "FAIL: expected a cache_hit usage row with saved cost, got '$rows'"; exit 1; }
+rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+  "SELECT count(*) FROM usage_events WHERE request_id='smoke-1' AND cache_result='miss' AND cost_nanousd>0")
+[ "$rows" = "1" ] || { echo "FAIL: expected the miss row to carry a cost, got '$rows'"; exit 1; }
 
 # --- second chain: the Anthropic primary serves claude-sonnet-5 ---
 status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
@@ -94,7 +151,6 @@ rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
 
 # --- failover: script the primary (openai-mock) to 503 twice for gpt-4o-mini;
 # the gateway retries once, then the cross-model Anthropic fallback serves ---
-MOCK="${MOCK:-http://localhost:9090}"
 curl -fsS -X POST "$MOCK/mock/scripts" -H 'Content-Type: application/json' \
   -d '{"model":"gpt-4o-mini","steps":[{"X-Mock-Status":"503"},{"X-Mock-Status":"503"}]}' >/dev/null
 status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
@@ -128,7 +184,9 @@ echo "breaker status: $status $(grep -i '^x-llmgw' "$hdrs" | tr -d '\r' | tr '\n
 grep -qi '^x-llmgw-attempts: 1' "$hdrs" || { echo "FAIL: expected 1 attempt with the primary open"; exit 1; }
 grep -qi '^x-llmgw-provider: anthropic-mock' "$hdrs" || { echo "FAIL: expected the fallback to serve"; exit 1; }
 [ "$before" = "$after" ] || { echo "FAIL: open primary was called"; exit 1; }
-$COMPOSE logs gateway 2>/dev/null | grep -q '"msg":"circuit breaker state change".*"to":"open"' || { echo "FAIL: no breaker-open log line"; exit 1; }
+# grep without -q: with pipefail, -q exiting on the first match would
+# SIGPIPE compose logs and fail the pipeline.
+$COMPOSE logs gateway 2>/dev/null | grep '"msg":"circuit breaker state change".*"to":"open"' >/dev/null || { echo "FAIL: no breaker-open log line"; exit 1; }
 
 # --- usage rows persisted (recorded after the response; allow a moment) ---
 sleep 1

@@ -162,3 +162,15 @@ count as success (target answered). `attempt` skips open targets (not
 counted as attempts), all open → 503 `all_upstreams_unavailable` +
 `Retry-After`. Transitions logged. `Deps.Now` is the breakers' clock.
 Details: DECISIONS #23.
+
+### Phase 6a (approved 2026-09-22)
+`internal/cache`: exact tier (SHA-256 of canonical params+messages) on
+`(key_id, request_hash)`, no embedding; semantic tier deferred to 6b.
+Pipeline auth → limit → cache → attempt; hit refunds TPM, keeps RPM;
+cache never fails a request (bypass + reason + expvar). Eligibility as
+two tables (`Eligible`/`Writable`); `tools` etc. still rejected so no
+tool opt-in. Writes via bounded queue + one worker, janitor on ticker,
+both owned by `Cache.Run` started from main. Pricing per target in
+nano-USD; `usage_events` gains cache_result/cost/saved_cost columns.
+Migration 0004 creates the full table incl. `vector(1536)` + HNSW; dims
+checked at startup. Details: DECISIONS #24–#27.
