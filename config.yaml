@@ -9,6 +9,17 @@ defaults:
   rpm: 60
   tpm: 100000
 
+# Retry/failover: per target, up to max_attempts tries with full-jitter
+# backoff in [0, min(max_delay, base_delay·2^(n-1))]; then the next target.
+# An upstream Retry-After is honored up to retry_after_cap, above which the
+# request fails over instead of waiting. Nothing is retried once any byte
+# has reached the client.
+retry:
+  max_attempts: 2
+  base_delay: 200ms
+  max_delay: 2s
+  retry_after_cap: 5s
+
 # type: anthropic speaks the Messages API; type: openai speaks the Chat
 # Completions API (OpenAI, vLLM, ...). The mock serves both.
 providers:

@@ -444,3 +444,97 @@ wrong model under the requested name.
 **Consequences.** The legacy flat `provider`/`upstream_model` keys on a
 model are rejected (unknown fields). Cross-model serving is validated in
 5a but first exercised on the wire in 5b.
+
+## 20. Three error classes; a timed-out request may already be billed (Phase 5b)
+
+**Context.** After a failed upstream attempt the gateway can retry the
+same target, move to the next one, or give up. Getting this wrong either
+hammers a broken provider or fails requests a second try would have
+served.
+
+**Decision.** `provider.Classify(err)` returns one of three classes,
+matched with `errors.As` on the typed errors and `errors.Is` on the
+sentinels (a raw `net.Error` is accepted as a fallback):
+
+| Input | Class |
+|---|---|
+| connect failure / reset before any response (`ErrUpstreamUnavailable`), header or idle timeout (`ErrUpstreamTimeout`), 429, 500, 502, 503, 504, 529, retryable stream error before the first token | retry-same |
+| 401, 403 (logged at ERROR: the gateway's credential), unlisted 5xx, `ErrUpstreamMalformed`, non-retryable stream error | failover-only |
+| 400, 404, 413, 422, unlisted 4xx, unsupported parameter, `context.Canceled` | fatal |
+
+The loop (`gateway.attempt`) tries each target up to `retry.max_attempts`
+times with full-jitter backoff, moves on for failover-only errors, and
+stops on fatal ones. Nothing is classified after the commit point.
+
+**A request that timed out after being sent may have been processed and
+billed upstream.** LLM calls have no side effects beyond cost, so
+retrying is semantically safe but can double-bill. That is the accepted
+tradeoff; the alternative (never retrying timeouts) turns every slow
+upstream into a client-visible failure.
+
+**Rejected.** A boolean `Retryable`: it can't express "don't retry here,
+but do try elsewhere", which is exactly the 401 and malformed cases.
+String-matching on error text: brittle and provider-specific.
+
+**Consequences.** `x-llmgw-attempts` counts upstream calls, including
+those that were billed and discarded. Unlisted statuses fall into the
+conservative bucket for their class (4xx fatal, 5xx failover-only).
+
+## 21. The streaming commit point is the first content-bearing chunk (Phase 5b)
+
+**Context.** #7 committed to a stream when the upstream returned 2xx,
+because nothing had to be held. Both providers send a role/`message_start`
+event before any token, and overload errors routinely arrive after it, so
+committing there would make the commonest pre-token failure impossible
+to fail over.
+
+**Decision.** `streamCompletion` opens the upstream inside the attempt
+loop and pulls until it has a chunk with content, a finish reason, or
+usage (`pullToFirstContent`). At most one preceding chunk is held; a
+second non-content chunk commits regardless, so the hold is bounded at
+one. Only then are `x-llmgw-*` headers set, `WriteHeader` called, and the
+held chunks flushed. Any failure before that point closes the stream and
+returns to the loop like a JSON-path error. After it, Phase 2 behavior
+is unchanged: one upstream, error event, no `[DONE]`.
+
+Once `WriteHeader` has run the status line is on the wire and cannot be
+replaced, and a client parsing SSE has already started a stream that a
+second upstream's chunks would corrupt (different ids, a second role
+announcement). That is why the header write, not the upstream 2xx, has to
+be the last moment a retry is legal, and why it is deferred to the point
+where there is real content to justify it.
+
+**Rejected.** Buffering the first N chunks or N milliseconds to widen the
+window: that is buffering (#6), and it hides real TTFT. Keeping the 2xx
+commit point: streaming failover would then cover only connect and
+status errors, not the overload errors that are the actual reason to
+have it.
+
+**Consequences.** Client TTFT is unchanged (the role chunk carries no
+content; headers now arrive with the first token instead of before it).
+A stream that ends cleanly with no content at all is malformed
+(failover-only), not a success.
+
+## 22. Per-attempt detail is a JSONB column on the usage row (Phase 5b)
+
+**Context.** Debugging a failed-over request needs to know what each
+attempt hit; billing needs the serving target. One row per client
+request (#9) must stay one row.
+
+**Decision.** `usage_events.attempts INTEGER` and `attempt_log JSONB`,
+an array of `{provider, upstream_model, outcome, status, latency_ms}`.
+`outcome` is a classification token (`status_503`, `timeout`,
+`unavailable`, `malformed`, `stream_error`, `cancelled`, `ok`), never
+upstream message text. `provider`/`upstream_model` on the row are the
+last attempt's, i.e. the target that served or the last one that failed.
+Limiter-rejected rows have `attempts = 0` and a NULL log.
+
+**Rejected.** A `usage_attempts` child table: one sync insert becomes N,
+or a transaction, on the response's critical path (#9), to serve
+cross-request attempt analytics that nothing needs yet. If a report ever
+wants p95 latency per provider per attempt, a view over
+`jsonb_array_elements(attempt_log)` gets there without a schema change.
+
+**Consequences.** The TPM reservation and RPM take happen once per
+client request, before the loop; reconciliation happens once, against
+the final row. Rows written before migration 0003 read as one attempt.

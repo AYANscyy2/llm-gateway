@@ -48,7 +48,7 @@ func TestRateLimitIntegration(t *testing.T) {
 	t.Cleanup(mock.Close)
 	clk := newFakeClock()
 	limiter := ratelimit.New(ratelimit.Options{Now: clk.now})
-	gw := newGatewayFull(t, mock.URL, "k", 2*time.Second, slog.New(slog.DiscardHandler), st, st, limiter, "defaults:\n  rpm: 100\n  tpm: 100000\n")
+	gw := newGatewayFull(t, mock.URL, "k", 2*time.Second, slog.New(slog.DiscardHandler), st, st, limiter, &fakeSleeper{}, "defaults:\n  rpm: 100\n  tpm: 100000\n")
 	srv := httptest.NewServer(gw.Handler())
 	t.Cleanup(srv.Close)
 	h := &harness{gw: srv}

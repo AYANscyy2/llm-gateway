@@ -92,6 +92,23 @@ rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
   "SELECT count(*) FROM usage_events WHERE request_id='smoke-rl-3' AND status='rate_limited' AND prompt_tokens=0 AND completion_tokens=0")
 [ "$rows" = "1" ] || { echo "FAIL: expected a rate_limited usage row, got '$rows'"; exit 1; }
 
+# --- failover: script the primary (openai-mock) to 503 twice for gpt-4o-mini;
+# the gateway retries once, then the cross-model Anthropic fallback serves ---
+MOCK="${MOCK:-http://localhost:9090}"
+curl -fsS -X POST "$MOCK/mock/scripts" -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-4o-mini","steps":[{"X-Mock-Status":"503"},{"X-Mock-Status":"503"}]}' >/dev/null
+status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
+  -H 'X-Request-ID: smoke-failover' \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}],"max_tokens":8}' "$GW/v1/chat/completions")
+echo "failover status: $status $(grep -i '^x-llmgw' "$hdrs" | tr -d '\r' | tr '\n' ' ')"
+[ "$status" = "200" ] || { echo "FAIL: failover expected 200: $(cat "$body")"; exit 1; }
+grep -qi '^x-llmgw-attempts: 3' "$hdrs" || { echo "FAIL: expected 3 attempts"; exit 1; }
+grep -qi '^x-llmgw-provider: anthropic-mock' "$hdrs" || { echo "FAIL: expected anthropic-mock to serve"; exit 1; }
+grep -q '"model":"claude-haiku-4-5-20251001"' "$body" || { echo "FAIL: cross-model response must report the serving model: $(cat "$body")"; exit 1; }
+rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+  "SELECT count(*) FROM usage_events WHERE request_id='smoke-failover' AND status='completed' AND provider='anthropic-mock' AND attempts=3 AND jsonb_array_length(attempt_log)=3 AND attempt_log->0->>'outcome'='status_503'")
+[ "$rows" = "1" ] || { echo "FAIL: expected a 3-attempt usage row, got '$rows'"; exit 1; }
+
 # --- usage rows persisted (recorded after the response; allow a moment) ---
 sleep 1
 rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
@@ -101,6 +118,6 @@ rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
   "SELECT count(*) FROM usage_events WHERE request_id='smoke-3' AND status='completed' AND provider='anthropic-mock' AND upstream_model='claude-sonnet-5'")
 [ "$rows" = "1" ] || { echo "FAIL: expected 1 anthropic-mock usage row, got '$rows'"; exit 1; }
 $COMPOSE exec -T postgres psql -U llmgw -d llmgw -c \
-  "SELECT request_id, provider, upstream_model, stream, status, prompt_tokens, completion_tokens, usage_source, latency_ms, ttft_ms FROM usage_events WHERE request_id LIKE 'smoke-%' ORDER BY id"
+  "SELECT request_id, provider, upstream_model, attempts, stream, status, prompt_tokens, completion_tokens, usage_source, latency_ms, ttft_ms FROM usage_events WHERE request_id LIKE 'smoke-%' ORDER BY id"
 
 echo "SMOKE OK"

@@ -140,3 +140,16 @@ request per attempt with the served name. `x-llmgw-provider` /
 `x-llmgw-attempts` on every response. Only `targets[0]` dispatched until
 5b (retry/failover/commit point) and 5c (breaker). Details: DECISIONS
 #18–#19.
+
+### Phase 5b (approved 2026-09-22)
+`provider.Classify` → retry-same / failover-only / fatal (table in
+DECISIONS #20). `internal/retry`: per-target `max_attempts`, full-jitter
+backoff, Retry-After honored up to `retry_after_cap` else fail over,
+`Sleeper` injected (select on ctx.Done + timer). `gateway.attempt` loop
+shared by JSON and stream paths; reservation taken once before it.
+Stream commit point = first content-bearing chunk, one chunk held, then
+WriteHeader; after that no retry ever. `usage_events.attempts` +
+`attempt_log JSONB` (outcome tokens, never message text). Mock: scripts
+by model (`/mock/scripts`, `/mock/calls`), `X-Mock-Retry-After`,
+`X-Mock-Drop`. Timed-out requests may double-bill: accepted. Details:
+DECISIONS #20–#22.

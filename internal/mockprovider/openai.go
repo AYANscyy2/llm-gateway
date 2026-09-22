@@ -44,11 +44,6 @@ func openaiError(w http.ResponseWriter, status int, typ, code, msg string) {
 // openaiChatCompletions speaks POST /v1/chat/completions with the same
 // X-Mock-* controls as the Anthropic endpoint.
 func (m *Mock) openaiChatCompletions(w http.ResponseWriter, r *http.Request) {
-	c, err := parseControls(r)
-	if err != nil {
-		openaiError(w, http.StatusBadRequest, "invalid_request_error", "invalid_control", err.Error())
-		return
-	}
 	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		openaiError(w, http.StatusUnauthorized, "invalid_request_error", "invalid_api_key", "missing bearer token")
 		return
@@ -67,8 +62,17 @@ func (m *Mock) openaiChatCompletions(w http.ResponseWriter, r *http.Request) {
 		openaiError(w, http.StatusBadRequest, "invalid_request_error", "", "messages: at least one message is required")
 		return
 	}
+	m.step(r, req.Model)
+	c, err := parseControls(r)
+	if err != nil {
+		openaiError(w, http.StatusBadRequest, "invalid_request_error", "invalid_control", err.Error())
+		return
+	}
 	if !m.waitLatency(r, c.latency) {
 		return
+	}
+	if c.drop != "" {
+		drop(w, c.drop, "text/event-stream")
 	}
 	if c.status != 0 {
 		typ, code := "server_error", ""
@@ -79,6 +83,9 @@ func (m *Mock) openaiChatCompletions(w http.ResponseWriter, r *http.Request) {
 			typ, code = "invalid_request_error", "invalid_value"
 		case http.StatusUnauthorized, http.StatusForbidden:
 			typ, code = "invalid_request_error", "invalid_api_key"
+		}
+		if c.retryAfter != "" {
+			w.Header().Set("Retry-After", c.retryAfter)
 		}
 		openaiError(w, c.status, typ, code, fmt.Sprintf("forced status %d", c.status))
 		return

@@ -4,8 +4,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -165,6 +167,10 @@ func TestRecordUsage(t *testing.T) {
 		RequestID: "rid", APIKeyID: k.ID, Model: "gpt-test", UpstreamModel: "claude", Provider: "mock",
 		Stream: true, Status: usage.StatusCompleted, FinishReason: "stop",
 		PromptTokens: 5, CompletionTokens: 7, Source: usage.SourceProvider, LatencyMS: 123, TTFTMS: &ttft,
+		Attempts: []usage.Attempt{
+			{Provider: "other", UpstreamModel: "claude", Outcome: "status_503", Status: 503, LatencyMS: 10},
+			{Provider: "mock", UpstreamModel: "claude", Outcome: "ok", Status: 200, LatencyMS: 100},
+		},
 	}
 	if err := s.RecordUsage(ctx, ev); err != nil {
 		t.Fatal(err)
@@ -192,16 +198,25 @@ func TestRecordUsage(t *testing.T) {
 		t.Errorf("ttft = %v", got.TTFTMS)
 	}
 	got.TTFTMS = ev.TTFTMS
-	if got != ev {
-		t.Errorf("round trip\n got %+v\nwant %+v", got, ev)
+	var attempts int
+	var log []byte
+	if err := s.pool.QueryRow(ctx, `SELECT attempts, attempt_log FROM usage_events WHERE request_id = 'rid'`).Scan(&attempts, &log); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(log, &got.Attempts); err != nil {
+		t.Fatalf("attempt_log %s: %v", log, err)
+	}
+	if attempts != 2 || !reflect.DeepEqual(got, ev) {
+		t.Errorf("round trip (attempts=%d)\n got %+v\nwant %+v", attempts, got, ev)
 	}
 	var nullFinish *string
 	var nullTTFT *int
-	if err := s.pool.QueryRow(ctx, `SELECT finish_reason, ttft_ms FROM usage_events WHERE request_id = 'rid2'`).Scan(&nullFinish, &nullTTFT); err != nil {
+	var nullLog *string
+	if err := s.pool.QueryRow(ctx, `SELECT finish_reason, ttft_ms, attempt_log, attempts FROM usage_events WHERE request_id = 'rid2'`).Scan(&nullFinish, &nullTTFT, &nullLog, &attempts); err != nil {
 		t.Fatal(err)
 	}
-	if nullFinish != nil || nullTTFT != nil {
-		t.Errorf("expected NULLs, got %v %v", nullFinish, nullTTFT)
+	if nullFinish != nil || nullTTFT != nil || nullLog != nil || attempts != 0 {
+		t.Errorf("expected NULLs and attempts=0, got %v %v %v %d", nullFinish, nullTTFT, nullLog, attempts)
 	}
 	if err := s.RecordUsage(ctx, usage.Event{RequestID: "bad", APIKeyID: k.ID, Status: "weird", Source: usage.SourceProvider}); err == nil {
 		t.Error("CHECK constraint should reject unknown status")

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,6 +27,15 @@ const (
 	HeaderTTFT       = "X-Mock-TTFT"        // streaming: delay before the first content delta
 	HeaderChunkDelay = "X-Mock-Chunk-Delay" // streaming: delay between content deltas
 	HeaderFailAfter  = "X-Mock-Fail-After"  // streaming: emit an error event after this many content deltas
+
+	HeaderRetryAfter = "X-Mock-Retry-After" // with X-Mock-Status: value for the Retry-After response header
+	HeaderDrop       = "X-Mock-Drop"        // before-headers | after-headers: close the connection there
+)
+
+// Drop modes for HeaderDrop.
+const (
+	DropBeforeHeaders = "before-headers"
+	DropAfterHeaders  = "after-headers"
 )
 
 // Options configure a mock instance. All fields are optional.
@@ -36,13 +46,88 @@ type Options struct {
 	OnCancel func(r *http.Request)
 }
 
-// Mock is a configured mock provider.
+// Mock is a configured mock provider. Scripts and call counts are keyed by
+// upstream model name, the one request attribute a gateway forwards, so a
+// test (or the smoke script, via /mock/scripts) can say "fail the next two
+// calls for model X, then succeed" without touching gateway headers.
 type Mock struct {
-	opts Options
+	opts    Options
+	mu      sync.Mutex
+	scripts map[string][]map[string]string
+	calls   map[string]int
 }
 
 // New builds a mock with the given options.
-func New(opts Options) *Mock { return &Mock{opts: opts} }
+func New(opts Options) *Mock {
+	return &Mock{opts: opts, scripts: map[string][]map[string]string{}, calls: map[string]int{}}
+}
+
+// Script queues control-header sets for the next len(steps) requests
+// naming model, in order; later requests use their own headers. An empty
+// step means "succeed with defaults". It replaces any pending script.
+func (m *Mock) Script(model string, steps ...map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.scripts[model] = append([]map[string]string(nil), steps...)
+}
+
+// Calls reports how many requests named model since the mock started.
+func (m *Mock) Calls(model string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls[model]
+}
+
+// step counts the call and, if a script is pending for model, applies its
+// next step's headers to r. Must run before parseControls.
+func (m *Mock) step(r *http.Request, model string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls[model]++
+	steps := m.scripts[model]
+	if len(steps) == 0 {
+		return
+	}
+	for k, v := range steps[0] {
+		r.Header.Set(k, v)
+	}
+	m.scripts[model] = steps[1:]
+}
+
+// scriptRequest is the body of POST /mock/scripts.
+type scriptRequest struct {
+	Model string              `json:"model"`
+	Steps []map[string]string `json:"steps"`
+}
+
+func (m *Mock) adminScripts(w http.ResponseWriter, r *http.Request) {
+	var sr scriptRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&sr); err != nil || sr.Model == "" {
+		http.Error(w, "want {\"model\": ..., \"steps\": [{header: value}, ...]}", http.StatusBadRequest)
+		return
+	}
+	m.Script(sr.Model, sr.Steps...)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (m *Mock) adminCalls(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]int{"calls": m.Calls(r.URL.Query().Get("model"))})
+}
+
+// drop closes the client connection at the requested point by panicking
+// with http.ErrAbortHandler, which net/http treats as "abort silently":
+// the connection is closed, nothing further is written, no log line.
+// before-headers: the client sees a connection reset with no response.
+// after-headers: the client has a 200 and an empty, truncated body.
+func drop(w http.ResponseWriter, mode, contentType string) {
+	if mode == DropAfterHeaders {
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
+	}
+	panic(http.ErrAbortHandler)
+}
 
 // Handler returns a mock with default options. It's exported so the
 // gateway's integration tests can host it in-process with httptest.
@@ -56,6 +141,8 @@ func (m *Mock) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/messages", m.anthropicMessages)
 	mux.HandleFunc("POST /v1/chat/completions", m.openaiChatCompletions)
+	mux.HandleFunc("POST /mock/scripts", m.adminScripts)
+	mux.HandleFunc("GET /mock/calls", m.adminCalls)
 	return mux
 }
 
@@ -90,6 +177,8 @@ type controls struct {
 	ttft         time.Duration
 	chunkDelay   time.Duration
 	failAfter    int // -1 = never
+	retryAfter   string
+	drop         string
 }
 
 func parseControls(r *http.Request) (controls, error) {
@@ -139,6 +228,20 @@ func parseControls(r *http.Request) (controls, error) {
 			return c, fmt.Errorf("%s: invalid count %q", HeaderFailAfter, v)
 		}
 		c.failAfter = n
+	}
+	if v := get(HeaderRetryAfter); v != "" {
+		if _, err := strconv.Atoi(v); err != nil {
+			return c, fmt.Errorf("%s: invalid seconds %q", HeaderRetryAfter, v)
+		}
+		c.retryAfter = v
+	}
+	if v := get(HeaderDrop); v != "" {
+		switch v {
+		case DropBeforeHeaders, DropAfterHeaders:
+			c.drop = v
+		default:
+			return c, fmt.Errorf("%s: invalid value %q", HeaderDrop, v)
+		}
 	}
 	if v := get(HeaderStopReason); v != "" {
 		switch v {
@@ -197,11 +300,6 @@ func anthropicError(w http.ResponseWriter, status int, typ, msg string) {
 }
 
 func (m *Mock) anthropicMessages(w http.ResponseWriter, r *http.Request) {
-	c, err := parseControls(r)
-	if err != nil {
-		anthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
-	}
 	if r.Header.Get("x-api-key") == "" {
 		anthropicError(w, http.StatusUnauthorized, "authentication_error", "missing x-api-key")
 		return
@@ -216,6 +314,12 @@ func (m *Mock) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		anthropicError(w, http.StatusBadRequest, "invalid_request_error", "invalid json: "+err.Error())
 		return
 	}
+	m.step(r, req.Model)
+	c, err := parseControls(r)
+	if err != nil {
+		anthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	if req.MaxTokens <= 0 {
 		anthropicError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens: must be greater than 0")
 		return
@@ -228,6 +332,9 @@ func (m *Mock) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	if !m.waitLatency(r, c.latency) {
 		return
 	}
+	if c.drop != "" {
+		drop(w, c.drop, "text/event-stream")
+	}
 
 	if c.status != 0 {
 		typ := "api_error"
@@ -238,6 +345,9 @@ func (m *Mock) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 			typ = "overloaded_error"
 		case http.StatusBadRequest:
 			typ = "invalid_request_error"
+		}
+		if c.retryAfter != "" {
+			w.Header().Set("Retry-After", c.retryAfter)
 		}
 		anthropicError(w, c.status, typ, fmt.Sprintf("forced status %d", c.status))
 		return

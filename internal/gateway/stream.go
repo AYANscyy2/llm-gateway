@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,23 +23,38 @@ import (
 // backpressure and cancellation both come for free from the two blocking
 // I/O calls sharing r.Context().
 //
-// Commit point: everything before sw.WriteHeader can still become a normal
-// JSON error with a real status. After it, the client has a 200 and an
-// open event stream; failures are reported as an in-band error event and
-// the stream is closed without [DONE].
-func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, target Target, req *openai.ChatRequest, start time.Time, ev usage.Event, res *ratelimit.Reservation) {
-	sp, ok := target.Provider.(provider.StreamProvider)
-	if !ok {
-		res.Reconcile(0)
-		openai.WriteError(w, http.StatusBadRequest, openai.ErrTypeInvalidRequest,
-			"streaming is not supported for this model", "stream", "unsupported_parameter")
-		return
-	}
-
-	st, err := sp.Stream(ctx, target.UpstreamModel, attemptRequest(target, req))
-	if err != nil {
-		g.writeProviderError(ctx, w, err)
-		g.recordFailure(ctx, ev, err, start, res)
+// Commit point: the first content-bearing chunk from upstream. Until then
+// no byte has reached the client, so any failure (connect, status, an
+// error event after the role chunk) can still fail over or become a JSON
+// error with a real status. After sw.WriteHeader the client has a 200 and
+// an open event stream; failures are reported as an in-band error event
+// and the stream is closed without [DONE]. There is never a second
+// upstream call after commit.
+func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, route Route, req *openai.ChatRequest, start time.Time, ev event, res *ratelimit.Reservation) {
+	var st provider.Stream
+	var held []*openai.ChatChunk
+	out := g.attempt(ctx, route, req, func(ctx context.Context, t Target, areq *openai.ChatRequest) error {
+		sp, ok := t.Provider.(provider.StreamProvider)
+		if !ok {
+			return &provider.UnsupportedParamError{Param: "stream", Reason: "streaming is not supported for this model"}
+		}
+		s, err := sp.Stream(ctx, t.UpstreamModel, areq)
+		if err != nil {
+			return err
+		}
+		pending, err := pullToFirstContent(s)
+		if err != nil {
+			s.Close()
+			return err
+		}
+		st, held = s, pending
+		return nil
+	})
+	ev.served(out)
+	setAttemptHeaders(w.Header(), out.target, len(out.attempts))
+	if out.err != nil {
+		g.writeProviderError(ctx, w, out.err)
+		g.recordFailure(ctx, ev, out.err, start, res)
 		return
 	}
 	defer st.Close()
@@ -53,6 +69,11 @@ func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, t
 	if err := sw.WriteHeader(http.StatusOK); err != nil {
 		g.logger.WarnContext(ctx, "stream: write headers", slog.String("err", err.Error()))
 		return
+	}
+	for _, chunk := range held {
+		if !g.sendChunk(ctx, sw, chunk, &acct, start) {
+			return
+		}
 	}
 
 	for {
@@ -69,21 +90,66 @@ func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, t
 			g.writeStreamError(ctx, sw, err)
 			return
 		}
-		b, err := json.Marshal(chunk)
-		if err != nil {
-			acct.err = err
-			g.writeStreamError(ctx, sw, err)
+		if !g.sendChunk(ctx, sw, chunk, &acct, start) {
 			return
 		}
-		if err := sw.Send(string(b)); err != nil {
-			// Client-side write failure: the client is gone or stalled past
-			// the write deadline. Returning cancels upstream via defer Close.
-			g.logger.InfoContext(ctx, "stream: client write failed", slog.String("err", err.Error()))
-			acct.err = context.Canceled
-			return
-		}
-		acct.observe(chunk, start)
 	}
+}
+
+// pullToFirstContent reads from a freshly opened stream until it has
+// something worth committing to: a chunk with content, a finish reason,
+// or usage. At most one preceding chunk (the role announcement both
+// providers send first) is held, so the commit is delayed by exactly the
+// events that carry no tokens and nothing is buffered beyond that. A
+// stream that ends or fails before then is reported as an error the
+// attempt loop can classify.
+func pullToFirstContent(s provider.Stream) ([]*openai.ChatChunk, error) {
+	var held []*openai.ChatChunk
+	for {
+		c, err := s.Next()
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("%w: stream ended before any content", provider.ErrUpstreamMalformed)
+		}
+		if err != nil {
+			return nil, err
+		}
+		held = append(held, c)
+		if contentBearing(c) || len(held) > 1 {
+			return held, nil
+		}
+	}
+}
+
+func contentBearing(c *openai.ChatChunk) bool {
+	if c.Usage != nil {
+		return true
+	}
+	for _, ch := range c.Choices {
+		if ch.FinishReason != nil || (ch.Delta.Content != nil && *ch.Delta.Content != "") {
+			return true
+		}
+	}
+	return false
+}
+
+// sendChunk writes one chunk; false means the stream is over (the error
+// event has been written or the client is gone) and acct is filled in.
+func (g *Gateway) sendChunk(ctx context.Context, sw *sse.Writer, chunk *openai.ChatChunk, acct *streamAccounting, start time.Time) bool {
+	b, err := json.Marshal(chunk)
+	if err != nil {
+		acct.err = err
+		g.writeStreamError(ctx, sw, err)
+		return false
+	}
+	if err := sw.Send(string(b)); err != nil {
+		// Client-side write failure: the client is gone or stalled past
+		// the write deadline. Returning cancels upstream via defer Close.
+		g.logger.InfoContext(ctx, "stream: client write failed", slog.String("err", err.Error()))
+		acct.err = context.Canceled
+		return false
+	}
+	acct.observe(chunk, start)
+	return true
 }
 
 // streamAccounting is what the loop learns that the provider's UsageReport
@@ -114,7 +180,7 @@ func (a *streamAccounting) observe(c *openai.ChatChunk, start time.Time) {
 // recordStream builds the usage row for a stream that got past the commit
 // point. Provider-reported counts win; anything the upstream never told us
 // is estimated from the text we actually delivered and flagged as such.
-func (g *Gateway) recordStream(ctx context.Context, ev usage.Event, st provider.Stream, acct streamAccounting, start time.Time, res *ratelimit.Reservation) {
+func (g *Gateway) recordStream(ctx context.Context, ev event, st provider.Stream, acct streamAccounting, start time.Time, res *ratelimit.Reservation) {
 	var unsupported *provider.UnsupportedParamError
 	if errors.As(acct.err, &unsupported) {
 		res.Reconcile(0)

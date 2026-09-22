@@ -70,6 +70,9 @@ func TestParseValid(t *testing.T) {
 	if got := cfg.Models["gpt-4o-mini"].Targets; len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("targets = %+v, want %+v", got, want)
 	}
+	if cfg.Retry != (Retry{MaxAttempts: 2, BaseDelay: 200 * time.Millisecond, MaxDelay: 2 * time.Second, RetryAfterCap: 5 * time.Second}) {
+		t.Errorf("retry defaults = %+v", cfg.Retry)
+	}
 	if cfg.Defaults.RPM != 30 || cfg.Defaults.TPM != 100_000 {
 		t.Errorf("rate limit defaults = rpm %d tpm %d, want 30/100000", cfg.Defaults.RPM, cfg.Defaults.TPM)
 	}
@@ -182,6 +185,24 @@ func TestParseErrors(t *testing.T) {
 			want: "defaults.tpm must be between 1 and 50000000",
 		},
 		{
+			name: "retry max_attempts too large",
+			yaml: "retry:\n  max_attempts: 11\n" + validYAML,
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: "retry.max_attempts must be between 1 and 10",
+		},
+		{
+			name: "retry negative delay",
+			yaml: "retry:\n  base_delay: -1s\n" + validYAML,
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: "retry.base_delay must be positive",
+		},
+		{
+			name: "retry max_delay below base_delay",
+			yaml: "retry:\n  base_delay: 3s\n  max_delay: 1s\n" + validYAML,
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: "retry.max_delay (1s) must be at least retry.base_delay (3s)",
+		},
+		{
 			name: "missing database url",
 			yaml: validYAML,
 			env:  map[string]string{"MOCK_KEY": "k"},
@@ -198,6 +219,17 @@ func TestParseErrors(t *testing.T) {
 				t.Fatalf("error %q does not contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseRetryExplicit(t *testing.T) {
+	cfg, err := Parse([]byte("retry:\n  max_attempts: 3\n  base_delay: 100ms\n  max_delay: 1s\n  retry_after_cap: 2s\n"+validYAML),
+		env(map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Retry != (Retry{MaxAttempts: 3, BaseDelay: 100 * time.Millisecond, MaxDelay: time.Second, RetryAfterCap: 2 * time.Second}) {
+		t.Errorf("retry = %+v", cfg.Retry)
 	}
 }
 

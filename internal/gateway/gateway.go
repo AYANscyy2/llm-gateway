@@ -20,6 +20,7 @@ import (
 	"llmgw/internal/openai"
 	"llmgw/internal/provider"
 	"llmgw/internal/ratelimit"
+	"llmgw/internal/retry"
 	"llmgw/internal/store"
 	"llmgw/internal/usage"
 )
@@ -69,6 +70,8 @@ type Deps struct {
 	Keys    auth.Authenticator
 	Usage   usage.Recorder
 	Limiter *ratelimit.Limiter
+	// Sleeper waits out retry backoff; tests inject one that never sleeps.
+	Sleeper retry.Sleeper
 }
 
 // Gateway holds the routing table and shared dependencies.
@@ -78,14 +81,15 @@ type Gateway struct {
 	logger        *slog.Logger
 	writeTimeout  time.Duration
 	defaultLimits ratelimit.Limits
+	policy        retry.Policy
 }
 
 // New builds the gateway from validated config plus a provider instance per
 // configured provider name. It fails if a model references a provider the
 // caller didn't supply; config validation should have caught this already.
 func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, logger *slog.Logger) (*Gateway, error) {
-	if deps.Keys == nil || deps.Usage == nil || deps.Limiter == nil {
-		return nil, errors.New("gateway: Deps.Keys, Deps.Usage and Deps.Limiter are required")
+	if deps.Keys == nil || deps.Usage == nil || deps.Limiter == nil || deps.Sleeper == nil {
+		return nil, errors.New("gateway: Deps.Keys, Deps.Usage, Deps.Limiter and Deps.Sleeper are required")
 	}
 	routes := make(map[string]Route, len(cfg.Models))
 	for name, m := range cfg.Models {
@@ -102,6 +106,10 @@ func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, 
 	return &Gateway{
 		routes: routes, deps: deps, logger: logger, writeTimeout: cfg.Server.WriteTimeout,
 		defaultLimits: ratelimit.Limits{RPM: cfg.Defaults.RPM, TPM: cfg.Defaults.TPM},
+		policy: retry.Policy{
+			MaxAttempts: cfg.Retry.MaxAttempts, BaseDelay: cfg.Retry.BaseDelay,
+			MaxDelay: cfg.Retry.MaxDelay, RetryAfterCap: cfg.Retry.RetryAfterCap,
+		},
 	}, nil
 }
 
@@ -151,28 +159,34 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		d := route.DefaultMaxTokens
 		req.MaxTokens = &d
 	}
-	// Only the primary is dispatched until failover lands; the chain is
-	// resolved and validated so config and routing already have their
-	// final shape.
-	target := route.Targets[0]
-	ev := g.newEvent(ctx, target, req)
+	ev := g.newEvent(ctx, route.Targets[0], req)
 	// Rate limiting sits here, after auth and before any upstream call. It
 	// needs the decoded body (prompt size, effective max_tokens), which is
-	// why it is not a middleware.
+	// why it is not a middleware. The reservation is taken once, before
+	// the attempt loop; retries and failover ride on it.
 	res, ok := g.reserve(ctx, w, req, ev, start)
 	if !ok {
 		return
 	}
-	setAttemptHeaders(w.Header(), target, 1)
 	if req.Stream {
-		g.streamCompletion(ctx, w, target, req, start, ev, res)
+		g.streamCompletion(ctx, w, route, req, start, ev, res)
 		return
 	}
 
-	resp, err := target.Provider.ChatCompletion(ctx, target.UpstreamModel, attemptRequest(target, req))
-	if err != nil {
-		g.writeProviderError(ctx, w, err)
-		g.recordFailure(ctx, ev, err, start, res)
+	var resp *openai.ChatResponse
+	out := g.attempt(ctx, route, req, func(ctx context.Context, t Target, areq *openai.ChatRequest) error {
+		r, err := t.Provider.ChatCompletion(ctx, t.UpstreamModel, areq)
+		if err != nil {
+			return err
+		}
+		resp = r
+		return nil
+	})
+	ev.served(out)
+	setAttemptHeaders(w.Header(), out.target, len(out.attempts))
+	if out.err != nil {
+		g.writeProviderError(ctx, w, out.err)
+		g.recordFailure(ctx, ev, out.err, start, res)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -191,8 +205,8 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 }
 
 // setAttemptHeaders exposes which upstream served the request and how
-// many attempts it took, on every response including errors. They are set
-// before dispatch so they precede the SSE commit point.
+// many attempts it took, on every response including errors. The stream
+// path sets them just before the SSE commit point.
 func setAttemptHeaders(h http.Header, t Target, attempts int) {
 	h.Set("x-llmgw-provider", t.ProviderName)
 	h.Set("x-llmgw-attempts", strconv.Itoa(attempts))
@@ -204,7 +218,7 @@ func setAttemptHeaders(h http.Header, t Target, attempts int) {
 // count. On rejection it writes the response (429, or 400 when the request
 // could never fit) and returns ok=false. x-ratelimit-* headers are set on
 // every outcome.
-func (g *Gateway) reserve(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, ev usage.Event, start time.Time) (*ratelimit.Reservation, bool) {
+func (g *Gateway) reserve(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, ev event, start time.Time) (*ratelimit.Reservation, bool) {
 	key, _ := auth.KeyFrom(ctx)
 	limits := g.limitsFor(key)
 	want := reservationFor(req)
@@ -292,9 +306,19 @@ func retryAfterSeconds(d time.Duration) int {
 	return max(s, 1)
 }
 
+// event wraps usage.Event so the handler can stamp the attempt loop's
+// result on it in one place.
+type event struct{ usage.Event }
+
+// served records which target ended the loop and the full attempt log.
+func (e *event) served(out attemptResult) {
+	e.Provider, e.UpstreamModel, e.Attempts = out.target.ProviderName, out.target.UpstreamModel, out.attempts
+}
+
 // newEvent seeds the usage row with what's known before calling upstream.
-func (g *Gateway) newEvent(ctx context.Context, t Target, req *openai.ChatRequest) usage.Event {
-	ev := usage.Event{
+func (g *Gateway) newEvent(ctx context.Context, t Target, req *openai.ChatRequest) event {
+	ev := event{}
+	ev.Event = usage.Event{
 		RequestID:     middleware.RequestIDFrom(ctx),
 		Model:         req.Model,
 		UpstreamModel: t.UpstreamModel,
@@ -310,7 +334,7 @@ func (g *Gateway) newEvent(ctx context.Context, t Target, req *openai.ChatReques
 // recordFailure writes the row for a request that reached upstream and
 // failed. Requests rejected before upstream (unsupported params) leave no
 // row: nothing was consumed.
-func (g *Gateway) recordFailure(ctx context.Context, ev usage.Event, err error, start time.Time, res *ratelimit.Reservation) {
+func (g *Gateway) recordFailure(ctx context.Context, ev event, err error, start time.Time, res *ratelimit.Reservation) {
 	var unsupported *provider.UnsupportedParamError
 	if errors.As(err, &unsupported) {
 		res.Reconcile(0)
@@ -332,13 +356,13 @@ func (g *Gateway) recordFailure(ctx context.Context, ev usage.Event, err error, 
 // context.WithoutCancel keeps the request's values (request_id for the
 // log line) but detaches from its cancellation. Failures are logged and
 // never affect the response, which is already on the wire.
-func (g *Gateway) record(ctx context.Context, ev usage.Event, res *ratelimit.Reservation) {
+func (g *Gateway) record(ctx context.Context, ev event, res *ratelimit.Reservation) {
 	if res != nil {
 		res.Reconcile(ev.PromptTokens + ev.CompletionTokens)
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := g.deps.Usage.RecordUsage(rctx, ev); err != nil {
+	if err := g.deps.Usage.RecordUsage(rctx, ev.Event); err != nil {
 		g.logger.ErrorContext(ctx, "record usage", slog.String("err", err.Error()))
 	}
 }
@@ -347,6 +371,13 @@ func (g *Gateway) record(ctx context.Context, ev usage.Event, res *ratelimit.Res
 // responses (before any body has been written).
 func (g *Gateway) writeProviderError(ctx context.Context, w http.ResponseWriter, err error) {
 	status, detail := g.mapProviderError(ctx, err)
+	// A final upstream 429 with a hint is passed on, capped at what the
+	// gateway itself would have waited, so the client gets an actionable
+	// number rather than the raw upstream figure.
+	var ue *provider.UpstreamError
+	if status == http.StatusTooManyRequests && errors.As(err, &ue) && ue.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(min(ue.RetryAfter, g.policy.RetryAfterCap))))
+	}
 	param, code := "", ""
 	if detail.Param != nil {
 		param = *detail.Param

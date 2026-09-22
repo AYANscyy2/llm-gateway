@@ -32,11 +32,12 @@ import (
 // per test case by injecting X-Mock-* headers on the way in, since the
 // gateway (correctly) doesn't forward client headers upstream.
 type harness struct {
-	gw   *httptest.Server
-	mock *httptest.Server
-	logs *bytes.Buffer
-	rec  *fakeRecorder
-	clk  *fakeClock
+	gw    *httptest.Server
+	mock  *httptest.Server
+	logs  *bytes.Buffer
+	rec   *fakeRecorder
+	clk   *fakeClock
+	sleep *fakeSleeper
 
 	mu       sync.Mutex
 	mockHdrs map[string]string
@@ -128,7 +129,7 @@ func newHarnessWithMock(t *testing.T, apiKey string, timeout time.Duration, opts
 // YAML block (rpm/tpm); the limiter runs on the harness's fake clock.
 func newHarnessFull(t *testing.T, apiKey string, timeout time.Duration, opts mockprovider.Options, keys auth.Authenticator, defaults string) *harness {
 	t.Helper()
-	h := &harness{logs: &bytes.Buffer{}, rec: &fakeRecorder{}, clk: newFakeClock()}
+	h := &harness{logs: &bytes.Buffer{}, rec: &fakeRecorder{}, clk: newFakeClock(), sleep: &fakeSleeper{}}
 	inner := mockprovider.New(opts).Handler()
 	h.mock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
@@ -142,9 +143,36 @@ func newHarnessFull(t *testing.T, apiKey string, timeout time.Duration, opts moc
 
 	logger := slog.New(middleware.NewLogHandler(slog.NewJSONHandler(h.logs, nil)))
 	limiter := ratelimit.New(ratelimit.Options{Now: h.clk.now})
-	h.gw = httptest.NewServer(newGatewayFull(t, h.mock.URL, apiKey, timeout, logger, h.rec, keys, limiter, defaults).Handler())
+	h.gw = httptest.NewServer(newGatewayFull(t, h.mock.URL, apiKey, timeout, logger, h.rec, keys, limiter, h.sleep, defaults).Handler())
 	t.Cleanup(h.gw.Close)
 	return h
+}
+
+// fakeSleeper records requested backoff delays and never waits. It still
+// honors an already-cancelled context, as the real one would.
+type fakeSleeper struct {
+	mu     sync.Mutex
+	delays []time.Duration
+	// block, if set, is closed by the test to release a Sleep that should
+	// observe a cancellation racing with it.
+	onSleep func(ctx context.Context) error
+}
+
+func (f *fakeSleeper) Sleep(ctx context.Context, d time.Duration) error {
+	f.mu.Lock()
+	f.delays = append(f.delays, d)
+	hook := f.onSleep
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx)
+	}
+	return ctx.Err()
+}
+
+func (f *fakeSleeper) slept() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Duration(nil), f.delays...)
 }
 
 // fakeClock drives the limiter in tests; nothing sleeps.
@@ -174,10 +202,10 @@ func (c *fakeClock) advance(d time.Duration) {
 // enough that tests not about them never hit one.
 func newGateway(t *testing.T, mockURL, apiKey string, timeout time.Duration, logger *slog.Logger, rec usage.Recorder) *gateway.Gateway {
 	t.Helper()
-	return newGatewayFull(t, mockURL, apiKey, timeout, logger, rec, fakeAuth{}, ratelimit.New(ratelimit.Options{}), "")
+	return newGatewayFull(t, mockURL, apiKey, timeout, logger, rec, fakeAuth{}, ratelimit.New(ratelimit.Options{}), &fakeSleeper{}, "")
 }
 
-func newGatewayFull(t *testing.T, mockURL, apiKey string, timeout time.Duration, logger *slog.Logger, rec usage.Recorder, keys auth.Authenticator, limiter *ratelimit.Limiter, defaults string) *gateway.Gateway {
+func newGatewayFull(t *testing.T, mockURL, apiKey string, timeout time.Duration, logger *slog.Logger, rec usage.Recorder, keys auth.Authenticator, limiter *ratelimit.Limiter, sleeper *fakeSleeper, defaults string) *gateway.Gateway {
 	t.Helper()
 	if defaults == "" {
 		defaults = "defaults:\n  rpm: 1000000\n  tpm: 10000000\n"
@@ -198,7 +226,7 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw, err := gateway.New(cfg, map[string]provider.Provider{"mock": anthropic.New(mockURL, apiKey, timeout)}, gateway.Deps{Keys: keys, Usage: rec, Limiter: limiter}, logger)
+	gw, err := gateway.New(cfg, map[string]provider.Provider{"mock": anthropic.New(mockURL, apiKey, timeout)}, gateway.Deps{Keys: keys, Usage: rec, Limiter: limiter, Sleeper: sleeper}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +416,7 @@ func TestDefaultMaxTokensApplied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw, err := gateway.New(cfg, map[string]provider.Provider{"m": anthropic.New(mock.URL, "k", time.Second)}, gateway.Deps{Keys: fakeAuth{}, Usage: &fakeRecorder{}, Limiter: ratelimit.New(ratelimit.Options{})}, slog.New(slog.DiscardHandler))
+	gw, err := gateway.New(cfg, map[string]provider.Provider{"m": anthropic.New(mock.URL, "k", time.Second)}, gateway.Deps{Keys: fakeAuth{}, Usage: &fakeRecorder{}, Limiter: ratelimit.New(ratelimit.Options{}), Sleeper: &fakeSleeper{}}, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

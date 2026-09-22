@@ -27,6 +27,7 @@ import (
 	"llmgw/internal/provider/anthropic"
 	"llmgw/internal/provider/openaicompat"
 	"llmgw/internal/ratelimit"
+	"llmgw/internal/retry"
 	"llmgw/internal/server"
 	"llmgw/internal/store"
 )
@@ -102,7 +103,7 @@ func serve() error {
 		}
 	}
 	limiter := ratelimit.New(ratelimit.Options{})
-	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st, Limiter: limiter}, logger)
+	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st, Limiter: limiter, Sleeper: retry.TimerSleeper{}}, logger)
 	if err != nil {
 		return err
 	}

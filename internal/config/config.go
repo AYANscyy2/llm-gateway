@@ -69,9 +69,23 @@ type Defaults struct {
 	TPM int `yaml:"tpm"`
 }
 
+// Retry tunes the per-request attempt loop. MaxAttempts is per target;
+// the chain length bounds the total.
+type Retry struct {
+	MaxAttempts int `yaml:"max_attempts"`
+	// BaseDelay and MaxDelay bound the full-jitter backoff:
+	// rand(0, min(MaxDelay, BaseDelay·2^(n-1))) before the n-th retry.
+	BaseDelay time.Duration `yaml:"base_delay"`
+	MaxDelay  time.Duration `yaml:"max_delay"`
+	// RetryAfterCap is the longest upstream Retry-After the gateway will
+	// honor by waiting; above it, the request fails over instead.
+	RetryAfterCap time.Duration `yaml:"retry_after_cap"`
+}
+
 // File is the shape of config.yaml.
 type File struct {
 	Defaults  Defaults   `yaml:"defaults"`
+	Retry     Retry      `yaml:"retry"`
 	Providers []Provider `yaml:"providers"`
 	Models    []Model    `yaml:"models"`
 }
@@ -91,6 +105,7 @@ type Server struct {
 type Config struct {
 	Server    Server
 	Defaults  Defaults
+	Retry     Retry
 	Providers map[string]Provider
 	Models    map[string]Model
 }
@@ -106,6 +121,14 @@ const (
 	// (milliseconds × capacity) far from overflow.
 	maxRateLimit          = 50_000_000
 	defaultRequestTimeout = 60 * time.Second
+
+	defaultRetryMaxAttempts   = 2
+	defaultRetryBaseDelay     = 200 * time.Millisecond
+	defaultRetryMaxDelay      = 2 * time.Second
+	defaultRetryRetryAfterCap = 5 * time.Second
+	// maxRetryAttempts keeps a misconfigured chain from hammering an
+	// upstream for minutes on one client request.
+	maxRetryAttempts = 10
 )
 
 // Load reads and validates config.yaml plus server settings from the
@@ -152,6 +175,9 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 			errs = append(errs, fmt.Errorf("defaults.%s must be between 1 and %d", l.name, maxRateLimit))
 		}
 	}
+
+	cfg.Retry = f.Retry
+	errs = append(errs, validateRetry(&cfg.Retry)...)
 
 	if len(f.Providers) == 0 {
 		errs = append(errs, errors.New("at least one provider is required"))
@@ -226,6 +252,38 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 		return nil, fmt.Errorf("config: %w", errors.Join(errs...))
 	}
 	return cfg, nil
+}
+
+// validateRetry fills defaults and rejects values the retry loop can't
+// honor. MaxDelay ≥ BaseDelay so the cap never zeroes the backoff.
+func validateRetry(r *Retry) []error {
+	var errs []error
+	switch {
+	case r.MaxAttempts == 0:
+		r.MaxAttempts = defaultRetryMaxAttempts
+	case r.MaxAttempts < 1 || r.MaxAttempts > maxRetryAttempts:
+		errs = append(errs, fmt.Errorf("retry.max_attempts must be between 1 and %d", maxRetryAttempts))
+	}
+	for _, d := range []struct {
+		name string
+		dst  *time.Duration
+		def  time.Duration
+	}{
+		{"base_delay", &r.BaseDelay, defaultRetryBaseDelay},
+		{"max_delay", &r.MaxDelay, defaultRetryMaxDelay},
+		{"retry_after_cap", &r.RetryAfterCap, defaultRetryRetryAfterCap},
+	} {
+		switch {
+		case *d.dst == 0:
+			*d.dst = d.def
+		case *d.dst < 0:
+			errs = append(errs, fmt.Errorf("retry.%s must be positive", d.name))
+		}
+	}
+	if r.MaxDelay < r.BaseDelay {
+		errs = append(errs, fmt.Errorf("retry.max_delay (%s) must be at least retry.base_delay (%s)", r.MaxDelay, r.BaseDelay))
+	}
+	return errs
 }
 
 // validateTargets checks a model's chain. "Same model" means the literal

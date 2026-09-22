@@ -29,14 +29,22 @@ import (
 // path each request hit.
 type chainHarness struct {
 	*harness
+	m     *mockprovider.Mock
 	mu    sync.Mutex
 	paths []string
 }
 
 func newChainHarness(t *testing.T, defaults string) *chainHarness {
 	t.Helper()
-	ch := &chainHarness{harness: &harness{logs: &bytes.Buffer{}, rec: &fakeRecorder{}, clk: newFakeClock()}}
-	inner := mockprovider.Handler()
+	return newChainHarnessTimeout(t, defaults, 2*time.Second)
+}
+
+// newChainHarnessTimeout also sets both providers' request_timeout (header
+// timeout and stream idle limit).
+func newChainHarnessTimeout(t *testing.T, defaults string, timeout time.Duration) *chainHarness {
+	t.Helper()
+	ch := &chainHarness{harness: &harness{logs: &bytes.Buffer{}, rec: &fakeRecorder{}, clk: newFakeClock(), sleep: &fakeSleeper{}}, m: mockprovider.New(mockprovider.Options{})}
+	inner := ch.m.Handler()
 	ch.mock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ch.mu.Lock()
 		ch.paths = append(ch.paths, r.URL.Path)
@@ -85,10 +93,10 @@ models:
 	logger := slog.New(middleware.NewLogHandler(slog.NewJSONHandler(ch.logs, nil)))
 	limiter := ratelimit.New(ratelimit.Options{Now: ch.clk.now})
 	providers := map[string]provider.Provider{
-		"oai":  openaicompat.New(ch.mock.URL, "k", 2*time.Second),
-		"mock": anthropic.New(ch.mock.URL, "k", 2*time.Second),
+		"oai":  openaicompat.New(ch.mock.URL, "k", timeout),
+		"mock": anthropic.New(ch.mock.URL, "k", timeout),
 	}
-	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: fakeAuth{}, Usage: ch.rec, Limiter: limiter}, logger)
+	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: fakeAuth{}, Usage: ch.rec, Limiter: limiter, Sleeper: ch.sleep}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,14 +205,15 @@ func TestChainStreamViaOpenAI(t *testing.T) {
 func TestAttemptHeadersOnErrors(t *testing.T) {
 	testutil.NoLeaks(t)
 	ch := newChainHarness(t, "")
+	// Every target 503s: both are tried twice, the last one is reported.
 	ch.setMock(map[string]string{mockprovider.HeaderStatus: "503"})
 
 	resp, raw := ch.post(t, `{"model":"gpt-chain","messages":[{"role":"user","content":"x"}]}`, nil)
 	if resp.StatusCode != 502 {
 		t.Fatalf("status %d: %s", resp.StatusCode, raw)
 	}
-	wantAttemptHeaders(t, resp.Header, "oai", "1")
-	if ev := ch.rec.last(t); ev.Status != usage.StatusError || ev.Provider != "oai" {
+	wantAttemptHeaders(t, resp.Header, "mock", "4")
+	if ev := ch.rec.last(t); ev.Status != usage.StatusError || ev.Provider != "mock" || len(ev.Attempts) != 4 {
 		t.Errorf("usage row = %+v", ev)
 	}
 
@@ -215,7 +224,7 @@ func TestAttemptHeadersOnErrors(t *testing.T) {
 	if got.resp.StatusCode != 502 {
 		t.Fatalf("stream status %d", got.resp.StatusCode)
 	}
-	wantAttemptHeaders(t, got.resp.Header, "oai", "1")
+	wantAttemptHeaders(t, got.resp.Header, "mock", "4")
 }
 
 func TestAttemptHeadersAbsentWhenRateLimited(t *testing.T) {

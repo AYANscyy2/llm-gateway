@@ -40,6 +40,21 @@ type Event struct {
 	Source           Source
 	LatencyMS        int
 	TTFTMS           *int
+	// Attempts is every upstream try in order; the last one is the one
+	// that produced the response (or the final error). Provider and
+	// UpstreamModel above always describe that last attempt. Empty when
+	// no upstream was called.
+	Attempts []Attempt
+}
+
+// Attempt is one upstream call. Outcome is a short classification token
+// ("ok", "status_503", "timeout", ...), never upstream message text.
+type Attempt struct {
+	Provider      string `json:"provider"`
+	UpstreamModel string `json:"upstream_model"`
+	Outcome       string `json:"outcome"`
+	Status        int    `json:"status,omitempty"`
+	LatencyMS     int    `json:"latency_ms"`
 }
 
 // Recorder persists events.
