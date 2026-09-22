@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"llmgw/internal/auth"
+	"llmgw/internal/breaker"
 	"llmgw/internal/config"
 	"llmgw/internal/middleware"
 	"llmgw/internal/openai"
@@ -42,6 +43,7 @@ type Target struct {
 	// CrossModel targets serve a different model than the client asked
 	// for; responses from them report UpstreamModel in the model field.
 	CrossModel bool
+	breaker    *breaker.Breaker
 }
 
 // servedModel is the name a response from t carries. Adapters echo
@@ -72,6 +74,8 @@ type Deps struct {
 	Limiter *ratelimit.Limiter
 	// Sleeper waits out retry backoff; tests inject one that never sleeps.
 	Sleeper retry.Sleeper
+	// Now is the breakers' clock.
+	Now func() time.Time
 }
 
 // Gateway holds the routing table and shared dependencies.
@@ -88,9 +92,12 @@ type Gateway struct {
 // configured provider name. It fails if a model references a provider the
 // caller didn't supply; config validation should have caught this already.
 func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, logger *slog.Logger) (*Gateway, error) {
-	if deps.Keys == nil || deps.Usage == nil || deps.Limiter == nil || deps.Sleeper == nil {
-		return nil, errors.New("gateway: Deps.Keys, Deps.Usage, Deps.Limiter and Deps.Sleeper are required")
+	if deps.Keys == nil || deps.Usage == nil || deps.Limiter == nil || deps.Sleeper == nil || deps.Now == nil {
+		return nil, errors.New("gateway: Deps.Keys, Deps.Usage, Deps.Limiter, Deps.Sleeper and Deps.Now are required")
 	}
+	// One breaker per distinct (provider, upstream model): a target that
+	// appears in several chains shares its health across them.
+	breakers := map[[2]string]*breaker.Breaker{}
 	routes := make(map[string]Route, len(cfg.Models))
 	for name, m := range cfg.Models {
 		r := Route{DefaultMaxTokens: m.DefaultMaxTokens, Targets: make([]Target, 0, len(m.Targets))}
@@ -99,7 +106,24 @@ func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, 
 			if !ok {
 				return nil, fmt.Errorf("gateway: model %q: no provider instance for %q", name, t.Provider)
 			}
-			r.Targets = append(r.Targets, Target{Provider: p, ProviderName: t.Provider, UpstreamModel: t.UpstreamModel, CrossModel: t.CrossModel})
+			key := [2]string{t.Provider, t.UpstreamModel}
+			b, ok := breakers[key]
+			if !ok {
+				b = breaker.New(breaker.Options{
+					FailureThreshold: cfg.Breaker.FailureThreshold, Cooldown: cfg.Breaker.Cooldown, Now: deps.Now,
+					OnTransition: func(from, to breaker.State) {
+						level := slog.LevelInfo
+						if to == breaker.Open {
+							level = slog.LevelWarn
+						}
+						logger.Log(context.Background(), level, "circuit breaker state change",
+							slog.String("provider", key[0]), slog.String("upstream_model", key[1]),
+							slog.String("from", from.String()), slog.String("to", to.String()))
+					},
+				})
+				breakers[key] = b
+			}
+			r.Targets = append(r.Targets, Target{Provider: p, ProviderName: t.Provider, UpstreamModel: t.UpstreamModel, CrossModel: t.CrossModel, breaker: b})
 		}
 		routes[name] = r
 	}
@@ -375,8 +399,12 @@ func (g *Gateway) writeProviderError(ctx context.Context, w http.ResponseWriter,
 	// gateway itself would have waited, so the client gets an actionable
 	// number rather than the raw upstream figure.
 	var ue *provider.UpstreamError
-	if status == http.StatusTooManyRequests && errors.As(err, &ue) && ue.RetryAfter > 0 {
+	var open *noTargetError
+	switch {
+	case status == http.StatusTooManyRequests && errors.As(err, &ue) && ue.RetryAfter > 0:
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(min(ue.RetryAfter, g.policy.RetryAfterCap))))
+	case errors.As(err, &open):
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(open.retryAfter)))
 	}
 	param, code := "", ""
 	if detail.Param != nil {
@@ -413,6 +441,9 @@ func (g *Gateway) mapProviderError(ctx context.Context, err error) (int, openai.
 		// answer sanely in case the connection is still open.
 		g.logger.InfoContext(ctx, "request cancelled", slog.String("err", err.Error()))
 		return 499, detail(openai.ErrTypeAPI, "request cancelled", "", "request_cancelled")
+	case errors.Is(err, errNoTargetAvailable):
+		g.logger.WarnContext(ctx, "all targets have open circuit breakers")
+		return http.StatusServiceUnavailable, detail(openai.ErrTypeAPI, "all upstream providers for this model are temporarily unavailable, retry later", "", "all_upstreams_unavailable")
 	}
 
 	g.logger.ErrorContext(ctx, "upstream error",

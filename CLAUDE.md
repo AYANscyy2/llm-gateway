@@ -153,3 +153,12 @@ WriteHeader; after that no retry ever. `usage_events.attempts` +
 by model (`/mock/scripts`, `/mock/calls`), `X-Mock-Retry-After`,
 `X-Mock-Drop`. Timed-out requests may double-bill: accepted. Details:
 DECISIONS #20–#22.
+
+### Phase 5c (approved 2026-09-22)
+`internal/breaker`: per `(provider, upstream_model)`, consecutive-failure
+threshold → Open → cooldown → one half-open probe; `Allow` then exactly
+one of `Success`/`Failure`/`Cancel`. Fatal-class (non-cancel) errors
+count as success (target answered). `attempt` skips open targets (not
+counted as attempts), all open → 503 `all_upstreams_unavailable` +
+`Retry-After`. Transitions logged. `Deps.Now` is the breakers' clock.
+Details: DECISIONS #23.

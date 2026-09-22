@@ -82,10 +82,19 @@ type Retry struct {
 	RetryAfterCap time.Duration `yaml:"retry_after_cap"`
 }
 
+// Breaker tunes the per-target circuit breaker.
+type Breaker struct {
+	// FailureThreshold consecutive failures open a target.
+	FailureThreshold int `yaml:"failure_threshold"`
+	// Cooldown is how long a target stays open before one probe is allowed.
+	Cooldown time.Duration `yaml:"cooldown"`
+}
+
 // File is the shape of config.yaml.
 type File struct {
 	Defaults  Defaults   `yaml:"defaults"`
 	Retry     Retry      `yaml:"retry"`
+	Breaker   Breaker    `yaml:"breaker"`
 	Providers []Provider `yaml:"providers"`
 	Models    []Model    `yaml:"models"`
 }
@@ -106,6 +115,7 @@ type Config struct {
 	Server    Server
 	Defaults  Defaults
 	Retry     Retry
+	Breaker   Breaker
 	Providers map[string]Provider
 	Models    map[string]Model
 }
@@ -126,6 +136,8 @@ const (
 	defaultRetryBaseDelay     = 200 * time.Millisecond
 	defaultRetryMaxDelay      = 2 * time.Second
 	defaultRetryRetryAfterCap = 5 * time.Second
+	defaultBreakerThreshold   = 5
+	defaultBreakerCooldown    = 30 * time.Second
 	// maxRetryAttempts keeps a misconfigured chain from hammering an
 	// upstream for minutes on one client request.
 	maxRetryAttempts = 10
@@ -178,6 +190,19 @@ func Parse(raw []byte, lookupEnv func(string) (string, bool)) (*Config, error) {
 
 	cfg.Retry = f.Retry
 	errs = append(errs, validateRetry(&cfg.Retry)...)
+	cfg.Breaker = f.Breaker
+	switch {
+	case cfg.Breaker.FailureThreshold == 0:
+		cfg.Breaker.FailureThreshold = defaultBreakerThreshold
+	case cfg.Breaker.FailureThreshold < 0:
+		errs = append(errs, errors.New("breaker.failure_threshold must be positive"))
+	}
+	switch {
+	case cfg.Breaker.Cooldown == 0:
+		cfg.Breaker.Cooldown = defaultBreakerCooldown
+	case cfg.Breaker.Cooldown < 0:
+		errs = append(errs, errors.New("breaker.cooldown must be positive"))
+	}
 
 	if len(f.Providers) == 0 {
 		errs = append(errs, errors.New("at least one provider is required"))

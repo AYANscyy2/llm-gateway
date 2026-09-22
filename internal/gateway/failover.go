@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"llmgw/internal/breaker"
 	"llmgw/internal/openai"
 	"llmgw/internal/provider"
 	"llmgw/internal/usage"
@@ -38,13 +39,27 @@ type attemptResult struct {
 // spells "give up on this target" without a flag variable.
 func (g *Gateway) attempt(ctx context.Context, route Route, req *openai.ChatRequest, try tryFunc) attemptResult {
 	var res attemptResult
+	// soonest is the shortest wait until some skipped target will probe,
+	// for the Retry-After when every target turns out to be open.
+	var soonest time.Duration
 targets:
 	for _, t := range route.Targets {
+		if !t.breaker.Allow() {
+			ra := t.breaker.RetryAfter()
+			if soonest == 0 || (ra > 0 && ra < soonest) {
+				soonest = ra
+			}
+			g.logger.WarnContext(ctx, "target skipped: circuit breaker open",
+				slog.String("provider", t.ProviderName), slog.String("upstream_model", t.UpstreamModel),
+				slog.Duration("probe_in", ra))
+			continue
+		}
 		res.target = t
 		for n := 1; ; n++ {
 			started := time.Now()
 			err := try(ctx, t, attemptRequest(t, req))
 			res.attempts = append(res.attempts, newAttempt(t, err, time.Since(started)))
+			report(t.breaker, err)
 			if err == nil {
 				res.err = nil
 				return res
@@ -75,9 +90,48 @@ targets:
 				res.err = err
 				return res
 			}
+			// The next try on this target needs the breaker's consent too:
+			// a failure elsewhere may have opened it meanwhile.
+			if !t.breaker.Allow() {
+				g.logAttempt(ctx, t, n, err, class, "breaker opened during backoff, failing over")
+				continue targets
+			}
 		}
 	}
+	if len(res.attempts) == 0 {
+		res.target = route.Targets[0]
+		res.err = &noTargetError{retryAfter: soonest}
+	}
 	return res
+}
+
+// errNoTargetAvailable is the sentinel behind noTargetError.
+var errNoTargetAvailable = errors.New("no target available: all circuit breakers open")
+
+// noTargetError is returned when the loop made no upstream call because
+// every target's breaker refused. retryAfter is the soonest probe.
+type noTargetError struct{ retryAfter time.Duration }
+
+func (e *noTargetError) Error() string { return errNoTargetAvailable.Error() }
+func (e *noTargetError) Is(target error) bool {
+	return target == errNoTargetAvailable
+}
+
+// report tells the target's breaker how an admitted attempt went. A fatal
+// error other than cancellation still means the target answered, which is
+// the health signal the breaker cares about; cancellation says nothing
+// and just releases a half-open probe.
+func report(b *breaker.Breaker, err error) {
+	switch {
+	case err == nil:
+		b.Success()
+	case errors.Is(err, context.Canceled):
+		b.Cancel()
+	case provider.Classify(err) == provider.Fatal:
+		b.Success()
+	default:
+		b.Failure()
+	}
 }
 
 // retryAfterOf extracts the upstream's Retry-After hint, if any.

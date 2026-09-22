@@ -20,6 +20,13 @@ retry:
   max_delay: 2s
   retry_after_cap: 5s
 
+# Circuit breaker, per (provider, upstream_model): after failure_threshold
+# consecutive failures the target is skipped for cooldown, then a single
+# probe request decides whether it is back.
+breaker:
+  failure_threshold: 5
+  cooldown: 30s
+
 # type: anthropic speaks the Messages API; type: openai speaks the Chat
 # Completions API (OpenAI, vLLM, ...). The mock serves both.
 providers:

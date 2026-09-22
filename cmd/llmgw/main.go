@@ -103,7 +103,7 @@ func serve() error {
 		}
 	}
 	limiter := ratelimit.New(ratelimit.Options{})
-	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st, Limiter: limiter, Sleeper: retry.TimerSleeper{}}, logger)
+	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: st, Usage: st, Limiter: limiter, Sleeper: retry.TimerSleeper{}, Now: time.Now}, logger)
 	if err != nil {
 		return err
 	}

@@ -109,6 +109,27 @@ rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
   "SELECT count(*) FROM usage_events WHERE request_id='smoke-failover' AND status='completed' AND provider='anthropic-mock' AND attempts=3 AND jsonb_array_length(attempt_log)=3 AND attempt_log->0->>'outcome'='status_503'")
 [ "$rows" = "1" ] || { echo "FAIL: expected a 3-attempt usage row, got '$rows'"; exit 1; }
 
+# --- circuit breaker: 503 the primary until it opens (threshold 5, two
+# attempts per request → three requests), then a request skips it: one
+# attempt, served by the fallback, primary not called ---
+curl -fsS -X POST "$MOCK/mock/scripts" -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-4o-mini","steps":[{"X-Mock-Status":"503"},{"X-Mock-Status":"503"},{"X-Mock-Status":"503"},{"X-Mock-Status":"503"},{"X-Mock-Status":"503"},{"X-Mock-Status":"503"}]}' >/dev/null
+for i in 1 2 3; do
+  curl -sS -o /dev/null -H 'Content-Type: application/json' -H "$AUTH" -H "X-Request-ID: smoke-br-$i" \
+    -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"x"}],"max_tokens":8}' "$GW/v1/chat/completions"
+done
+before=$(curl -fsS "$MOCK/mock/calls?model=gpt-4o-mini")
+status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
+  -H 'X-Request-ID: smoke-breaker' \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"x"}],"max_tokens":8}' "$GW/v1/chat/completions")
+after=$(curl -fsS "$MOCK/mock/calls?model=gpt-4o-mini")
+echo "breaker status: $status $(grep -i '^x-llmgw' "$hdrs" | tr -d '\r' | tr '\n' ' ') primary calls before/after: $before $after"
+[ "$status" = "200" ] || { echo "FAIL: breaker expected 200: $(cat "$body")"; exit 1; }
+grep -qi '^x-llmgw-attempts: 1' "$hdrs" || { echo "FAIL: expected 1 attempt with the primary open"; exit 1; }
+grep -qi '^x-llmgw-provider: anthropic-mock' "$hdrs" || { echo "FAIL: expected the fallback to serve"; exit 1; }
+[ "$before" = "$after" ] || { echo "FAIL: open primary was called"; exit 1; }
+$COMPOSE logs gateway 2>/dev/null | grep -q '"msg":"circuit breaker state change".*"to":"open"' || { echo "FAIL: no breaker-open log line"; exit 1; }
+
 # --- usage rows persisted (recorded after the response; allow a moment) ---
 sleep 1
 rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \

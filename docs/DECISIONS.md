@@ -538,3 +538,45 @@ wants p95 latency per provider per attempt, a view over
 **Consequences.** The TPM reservation and RPM take happen once per
 client request, before the loop; reconciliation happens once, against
 the final row. Rows written before migration 0003 read as one attempt.
+
+## 23. Circuit breaker: consecutive failures, one half-open probe, per target (Phase 5c)
+
+**Context.** Failover alone still routes every request through a dead
+primary first. With `max_attempts: 2` and a 60 s header timeout, each
+client request waits up to two minutes before the fallback is tried, and
+the dead provider keeps receiving full traffic × attempts while it is
+trying to recover. Failover without a breaker hammers exactly the
+upstream that most needs to be left alone.
+
+**Decision.** `internal/breaker`: one breaker per distinct `(provider,
+upstream_model)`, shared across every chain that names it. Closed →
+Open after `failure_threshold` consecutive failures; Open refuses calls
+for `cooldown`; then HalfOpen admits **one** probe at a time (a mutex
+and a `probing` flag; `TestSingleProbeUnderLoad` proves it under 100
+goroutines with `-race`). Probe success closes, probe failure re-opens
+with a fresh cooldown. The contract is "one report per admitted call":
+`Success`, `Failure`, or `Cancel`. The gateway reports a fatal-class
+error other than cancellation as a success, because the target answered
+and its health is what the breaker tracks; cancellation reports
+`Cancel`, which only releases a probe slot so a client that disconnects
+mid-probe can't leave the target half-open forever. Transitions are
+reported through a callback fired after the lock is released and logged
+(WARN on → Open).
+
+`gateway.attempt` skips a target whose breaker refuses (logged with
+`probe_in`), re-asks before each retry on the same target, and, if it
+made no upstream call at all, returns 503 `all_upstreams_unavailable`
+with `Retry-After` set to the soonest probe. Skips are not attempts:
+`x-llmgw-attempts` and `usage_events.attempts` keep counting upstream
+calls.
+
+**Rejected.** A rolling error-rate window: the better statistic at high
+volume, but it needs a ring buffer and a minimum sample size to avoid
+opening on the first two requests of a quiet minute; a consecutive
+count is simpler, less surprising at this traffic, and the threshold is
+configurable. One breaker per provider: overload is per model (529 is),
+and the chain is per target anyway.
+
+**Consequences.** Only pre-commit outcomes feed the breaker; a stream
+that dies after its first token is outside the loop and not counted.
+Breaker state is per process, like the rate limiter (#14).

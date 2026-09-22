@@ -210,6 +210,10 @@ func newGatewayFull(t *testing.T, mockURL, apiKey string, timeout time.Duration,
 	if defaults == "" {
 		defaults = "defaults:\n  rpm: 1000000\n  tpm: 10000000\n"
 	}
+	// Tests not about the breaker must not trip it across cases.
+	if !strings.Contains(defaults, "breaker:") {
+		defaults += "breaker:\n  failure_threshold: 1000000\n"
+	}
 	cfg, err := config.Parse([]byte(defaults+`
 providers:
   - name: mock
@@ -226,7 +230,7 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw, err := gateway.New(cfg, map[string]provider.Provider{"mock": anthropic.New(mockURL, apiKey, timeout)}, gateway.Deps{Keys: keys, Usage: rec, Limiter: limiter, Sleeper: sleeper}, logger)
+	gw, err := gateway.New(cfg, map[string]provider.Provider{"mock": anthropic.New(mockURL, apiKey, timeout)}, gateway.Deps{Keys: keys, Usage: rec, Limiter: limiter, Sleeper: sleeper, Now: time.Now}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +420,7 @@ func TestDefaultMaxTokensApplied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gw, err := gateway.New(cfg, map[string]provider.Provider{"m": anthropic.New(mock.URL, "k", time.Second)}, gateway.Deps{Keys: fakeAuth{}, Usage: &fakeRecorder{}, Limiter: ratelimit.New(ratelimit.Options{}), Sleeper: &fakeSleeper{}}, slog.New(slog.DiscardHandler))
+	gw, err := gateway.New(cfg, map[string]provider.Provider{"m": anthropic.New(mock.URL, "k", time.Second)}, gateway.Deps{Keys: fakeAuth{}, Usage: &fakeRecorder{}, Limiter: ratelimit.New(ratelimit.Options{}), Sleeper: &fakeSleeper{}, Now: time.Now}, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

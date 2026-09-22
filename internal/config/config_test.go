@@ -73,6 +73,9 @@ func TestParseValid(t *testing.T) {
 	if cfg.Retry != (Retry{MaxAttempts: 2, BaseDelay: 200 * time.Millisecond, MaxDelay: 2 * time.Second, RetryAfterCap: 5 * time.Second}) {
 		t.Errorf("retry defaults = %+v", cfg.Retry)
 	}
+	if cfg.Breaker != (Breaker{FailureThreshold: 5, Cooldown: 30 * time.Second}) {
+		t.Errorf("breaker defaults = %+v", cfg.Breaker)
+	}
 	if cfg.Defaults.RPM != 30 || cfg.Defaults.TPM != 100_000 {
 		t.Errorf("rate limit defaults = rpm %d tpm %d, want 30/100000", cfg.Defaults.RPM, cfg.Defaults.TPM)
 	}
@@ -203,6 +206,18 @@ func TestParseErrors(t *testing.T) {
 			want: "retry.max_delay (1s) must be at least retry.base_delay (3s)",
 		},
 		{
+			name: "breaker negative threshold",
+			yaml: "breaker:\n  failure_threshold: -1\n" + validYAML,
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: "breaker.failure_threshold must be positive",
+		},
+		{
+			name: "breaker negative cooldown",
+			yaml: "breaker:\n  cooldown: -5s\n" + validYAML,
+			env:  map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"},
+			want: "breaker.cooldown must be positive",
+		},
+		{
 			name: "missing database url",
 			yaml: validYAML,
 			env:  map[string]string{"MOCK_KEY": "k"},
@@ -230,6 +245,14 @@ func TestParseRetryExplicit(t *testing.T) {
 	}
 	if cfg.Retry != (Retry{MaxAttempts: 3, BaseDelay: 100 * time.Millisecond, MaxDelay: time.Second, RetryAfterCap: 2 * time.Second}) {
 		t.Errorf("retry = %+v", cfg.Retry)
+	}
+	cfg, err = Parse([]byte("breaker:\n  failure_threshold: 2\n  cooldown: 10s\n"+validYAML),
+		env(map[string]string{"MOCK_KEY": "k", "LLMGW_DATABASE_URL": "postgres://x"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Breaker != (Breaker{FailureThreshold: 2, Cooldown: 10 * time.Second}) {
+		t.Errorf("breaker = %+v", cfg.Breaker)
 	}
 }
 

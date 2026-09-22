@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -61,6 +62,10 @@ func newChainHarnessTimeout(t *testing.T, defaults string, timeout time.Duration
 	if defaults == "" {
 		defaults = "defaults:\n  rpm: 1000000\n  tpm: 10000000\n"
 	}
+	// Tests not about the breaker must not trip it across cases.
+	if !strings.Contains(defaults, "breaker:") {
+		defaults += "breaker:\n  failure_threshold: 1000000\n"
+	}
 	cfg, err := config.Parse([]byte(defaults+`
 providers:
   - name: oai
@@ -96,7 +101,7 @@ models:
 		"oai":  openaicompat.New(ch.mock.URL, "k", timeout),
 		"mock": anthropic.New(ch.mock.URL, "k", timeout),
 	}
-	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: fakeAuth{}, Usage: ch.rec, Limiter: limiter, Sleeper: ch.sleep}, logger)
+	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: fakeAuth{}, Usage: ch.rec, Limiter: limiter, Sleeper: ch.sleep, Now: ch.clk.now}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
