@@ -95,6 +95,11 @@ type Gateway struct {
 	writeTimeout  time.Duration
 	defaultLimits ratelimit.Limits
 	policy        retry.Policy
+	// embedding is the semantic tier's model and price, for the usage row.
+	embedding struct {
+		model string
+		price usage.Price
+	}
 }
 
 // New builds the gateway from validated config plus a provider instance per
@@ -140,14 +145,16 @@ func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, 
 		}
 		routes[name] = r
 	}
-	return &Gateway{
+	g := &Gateway{
 		routes: routes, deps: deps, logger: logger, writeTimeout: cfg.Server.WriteTimeout,
 		defaultLimits: ratelimit.Limits{RPM: cfg.Defaults.RPM, TPM: cfg.Defaults.TPM},
 		policy: retry.Policy{
 			MaxAttempts: cfg.Retry.MaxAttempts, BaseDelay: cfg.Retry.BaseDelay,
 			MaxDelay: cfg.Retry.MaxDelay, RetryAfterCap: cfg.Retry.RetryAfterCap,
 		},
-	}, nil
+	}
+	g.embedding.model, g.embedding.price = cfg.Cache.Embedding.Model, cfg.Cache.Embedding.Pricing.Price()
+	return g, nil
 }
 
 // Handler returns the fully wired http.Handler including middleware.
@@ -216,6 +223,9 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// TPM is refunded in full because no tokens were generated.
 	lookup := g.deps.Cache.Lookup(ctx, ev.APIKeyID, req, route.Cache, r.Header.Get(cache.BypassHeader))
 	ev.CacheResult = string(lookup.Tier)
+	// The embedding call is billed to the key whatever the outcome.
+	ev.EmbeddingTokens = lookup.Embedding.Tokens
+	ev.EmbeddingCostNanoUSD = g.embedding.price.Cost(lookup.Embedding.Tokens, 0)
 	w.Header().Set(cache.BypassHeader, string(lookup.Tier))
 	if lookup.Hit() {
 		g.serveCacheHit(ctx, w, route, req, lookup, ev, start, res)
@@ -276,10 +286,15 @@ func (g *Gateway) cacheWrite(ctx context.Context, route Route, lookup cache.Resu
 		return
 	}
 	now := g.deps.Now()
-	g.deps.Cache.Put(ctx, cache.Entry{
+	e := cache.Entry{
 		KeyID: ev.APIKeyID, Model: resp.Model, ParamsHash: lookup.Key.ParamsHash, RequestHash: lookup.Key.RequestHash,
 		Response: resp, Usage: resp.Usage, CreatedAt: now, ExpiresAt: now.Add(route.Cache.TTL),
-	})
+	}
+	// The vector the lookup computed is the one stored: a miss embeds once.
+	if lookup.Embedding.Vector != nil {
+		e.EmbeddingModel, e.Embedding = g.embedding.model, lookup.Embedding.Vector
+	}
+	g.deps.Cache.Put(ctx, e)
 }
 
 // serveCacheHit answers from the cache on either path. The usage row is

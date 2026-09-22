@@ -4,12 +4,18 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/pgvector/pgvector-go"
+
 	"llmgw/internal/cache"
+	"llmgw/internal/mockprovider"
 	"llmgw/internal/openai"
 	"llmgw/internal/usage"
 )
@@ -181,5 +187,198 @@ func TestUsageCacheColumns(t *testing.T) {
 	ev.RequestID, ev.CacheResult = "none", ""
 	if err := s.RecordUsage(ctx, ev); err != nil {
 		t.Errorf("empty cache_result should store NULL: %v", err)
+	}
+}
+
+func semanticEntry(keyID int64, hash, text string, now time.Time) cache.Entry {
+	e := cacheEntry(keyID, hash, now)
+	e.Response.Choices[0].Message.Content = text
+	e.EmbeddingModel = "emb"
+	e.Embedding = mockprovider.Embed(text, 1536)
+	return e
+}
+
+func semQuery(keyID int64, text string, now time.Time) cache.SemanticQuery {
+	return cache.SemanticQuery{
+		KeyID: keyID, Model: "gpt-x", ParamsHash: "p", EmbeddingModel: "emb",
+		Vector: mockprovider.Embed(text, 1536), Now: now, EFSearch: 40, MaxScanTuples: 20_000,
+	}
+}
+
+func TestCacheSemanticLookup(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	_, a, _ := s.CreateKey(ctx, "a", KeyLimits{})
+	_, b, _ := s.CreateKey(ctx, "b", KeyLimits{})
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := s.PutEntry(ctx, semanticEntry(a.ID, "h1", "@group=g what is 2+2", now)); err != nil {
+		t.Fatal(err)
+	}
+	// Round trip through the binary codec: the stored vector is the one
+	// we wrote (cosine with itself is 1 within float32 error).
+	got, sim, err := s.GetSemantic(ctx, semQuery(a.ID, "@group=g what is 2+2", now))
+	if err != nil || got == nil || sim < 0.9999 || got.EmbeddingModel != "emb" || got.Response.Choices[0].Message.Content != "@group=g what is 2+2" {
+		t.Fatalf("self lookup: %+v sim=%v err=%v", got, sim, err)
+	}
+	got, sim, err = s.GetSemantic(ctx, semQuery(a.ID, "@group=g @dist=0.04 what's two plus two", now))
+	if err != nil || got == nil || sim < 0.9599 || sim > 0.9601 {
+		t.Fatalf("near lookup: sim=%v err=%v", sim, err)
+	}
+	cases := []struct {
+		name string
+		q    cache.SemanticQuery
+	}{
+		{"other key", semQuery(b.ID, "@group=g what is 2+2", now)},
+		{"expired", semQuery(a.ID, "@group=g what is 2+2", now.Add(time.Hour))},
+	}
+	q := semQuery(a.ID, "@group=g what is 2+2", now)
+	q.Model = "other-model"
+	cases = append(cases, struct {
+		name string
+		q    cache.SemanticQuery
+	}{"other model", q})
+	q = semQuery(a.ID, "@group=g what is 2+2", now)
+	q.ParamsHash = "p2"
+	cases = append(cases, struct {
+		name string
+		q    cache.SemanticQuery
+	}{"other params", q})
+	q = semQuery(a.ID, "@group=g what is 2+2", now)
+	q.EmbeddingModel = "emb-v2"
+	cases = append(cases, struct {
+		name string
+		q    cache.SemanticQuery
+	}{"other embedding model", q})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, err := s.GetSemantic(ctx, tc.q)
+			if err != nil || got != nil {
+				t.Errorf("want no candidate, got %+v err=%v", got, err)
+			}
+		})
+	}
+	// An exact-only entry (NULL embedding) is never a semantic candidate,
+	// and upserting it with a vector makes it one.
+	if err := s.PutEntry(ctx, cacheEntry(b.ID, "h2", now)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := s.GetSemantic(ctx, semQuery(b.ID, "four <b>", now)); got != nil {
+		t.Errorf("NULL-embedding row returned: %+v", got)
+	}
+	if err := s.PutEntry(ctx, semanticEntry(b.ID, "h2", "four <b>", now)); err != nil {
+		t.Fatal(err)
+	}
+	if got, sim, _ := s.GetSemantic(ctx, semQuery(b.ID, "four <b>", now)); got == nil || sim < 0.9999 {
+		t.Errorf("upsert with vector: %+v %v", got, sim)
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM cache_entries WHERE key_id = $1`, b.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("upsert should keep one row, have %d", n)
+	}
+}
+
+// TestCacheSemanticRecallUnderFilter is the filtered-ANN case: key A owns
+// many entries closer to the query than key B's one relevant entry, so a
+// plain HNSW scan's top ef_search candidates are all A's and the key_id
+// filter leaves nothing. The store's iterative scan must still find B's
+// row. The control run, same query with iterative scan off, must miss,
+// or the test would not be proving anything.
+//
+// Key B also owns many unrelated rows. With a single row per key the
+// planner never touches HNSW at all: it walks the (key_id, request_hash)
+// B-tree, sorts the handful of rows by distance, and is exact. The ANN
+// problem only exists once a key has enough rows that the planner picks
+// the vector index, which is the case this test constructs and asserts
+// via EXPLAIN.
+func TestCacheSemanticRecallUnderFilter(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	_, a, _ := s.CreateKey(ctx, "crowd", KeyLimits{})
+	_, b, _ := s.CreateKey(ctx, "target", KeyLimits{})
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	const crowd = 400
+	for i := 0; i < crowd; i++ {
+		// All within similarity 0.995..0.999 of the centroid: strictly
+		// nearer than B's row at 0.98.
+		text := fmt.Sprintf("@group=g @dist=0.00%d crowd row %d", 1+i%5, i)
+		if err := s.PutEntry(ctx, semanticEntry(a.ID, fmt.Sprintf("a%d", i), text, now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < crowd; i++ {
+		text := fmt.Sprintf("@group=elsewhere @dist=0.1 unrelated row %d", i)
+		if err := s.PutEntry(ctx, semanticEntry(b.ID, fmt.Sprintf("b%d", i), text, now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PutEntry(ctx, semanticEntry(b.ID, "b", "@group=g @dist=0.02 the one we want", now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, `ANALYZE cache_entries`); err != nil {
+		t.Fatal(err)
+	}
+	q := semQuery(b.ID, "@group=g centroid query", now)
+
+	// Control: no iterative scan. Force the index so the planner cannot
+	// rescue the query with a sequential scan on a small table.
+	control := func(iterative string) (found bool, plan string) {
+		t.Helper()
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx) //nolint:errcheck
+		for _, stmt := range []string{
+			"SET LOCAL enable_seqscan = off",
+			"SET LOCAL hnsw.ef_search = 40",
+			"SET LOCAL hnsw.iterative_scan = " + iterative,
+		} {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const query = `SELECT id FROM cache_entries
+			WHERE key_id = $2 AND model = $3 AND params_hash = $4 AND embedding_model = $5 AND expires_at > $6
+			ORDER BY embedding <=> $1 LIMIT 1`
+		args := []any{pgvector.NewVector(q.Vector), q.KeyID, q.Model, q.ParamsHash, q.EmbeddingModel, q.Now}
+		rows, err := tx.Query(ctx, "EXPLAIN "+query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var line string
+			_ = rows.Scan(&line)
+			plan += line + "\n"
+		}
+		rows.Close()
+		var id int64
+		err = tx.QueryRow(ctx, query, args...).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, plan
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return true, plan
+	}
+	found, plan := control("off")
+	if !strings.Contains(plan, "cache_entries_embedding_idx") {
+		t.Fatalf("control did not use the HNSW index; the test proves nothing:\n%s", plan)
+	}
+	if found {
+		t.Fatalf("control (iterative_scan off) found the target; the crowd is not crowding:\n%s", plan)
+	}
+
+	// The real lookup, with iterative scan.
+	got, sim, err := s.GetSemantic(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.KeyID != b.ID || got.RequestHash != "b" {
+		t.Fatalf("iterative scan missed the target: %+v", got)
+	}
+	if sim < 0.9799 || sim > 0.9801 {
+		t.Errorf("similarity %.5f, want 0.98", sim)
 	}
 }

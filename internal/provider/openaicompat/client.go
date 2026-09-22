@@ -120,37 +120,9 @@ func encodeRequest(upstreamModel string, req *openai.ChatRequest) ([]byte, error
 // validate rejects what the gateway can't honor. Unknown fields were never
 // decoded into the struct, so forwarding would silently drop them (see
 // DECISIONS #2); tool roles would lose their tool_call_id the same way.
+// The rules are the shared ones; this adapter adds none of its own.
 func validate(req *openai.ChatRequest) error {
-	if len(req.Unsupported) > 0 {
-		return &provider.UnsupportedParamError{Param: req.Unsupported[0], Reason: "not supported by this gateway"}
-	}
-	if req.StreamOptions != nil && !req.Stream {
-		return &provider.UnsupportedParamError{Param: "stream_options", Reason: "only allowed when stream is true"}
-	}
-	if req.N != nil && *req.N != 1 {
-		return &provider.UnsupportedParamError{Param: "n", Reason: "only n=1 is supported"}
-	}
-	if len(req.Messages) == 0 {
-		return &provider.UnsupportedParamError{Param: "messages", Reason: "must contain at least one message"}
-	}
-	for _, mt := range []struct {
-		name string
-		v    *int
-	}{{"max_tokens", req.MaxTokens}, {"max_completion_tokens", req.MaxCompletionTokens}} {
-		if mt.v != nil && *mt.v <= 0 {
-			return &provider.UnsupportedParamError{Param: mt.name, Reason: "must be greater than 0"}
-		}
-	}
-	for i, m := range req.Messages {
-		switch m.Role {
-		case "system", "developer", "user", "assistant":
-		case "tool", "function":
-			return &provider.UnsupportedParamError{Param: fmt.Sprintf("messages[%d].role", i), Reason: "tool calling is not supported"}
-		default:
-			return &provider.UnsupportedParamError{Param: fmt.Sprintf("messages[%d].role", i), Reason: fmt.Sprintf("unknown role %q", m.Role)}
-		}
-	}
-	return nil
+	return provider.ValidateRequest(req)
 }
 
 // errorBody is the OpenAI error envelope.

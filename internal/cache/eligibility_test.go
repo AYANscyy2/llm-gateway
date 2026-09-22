@@ -25,6 +25,9 @@ func TestEligible(t *testing.T) {
 		{"temperature 0.7 with opt-in", LookupInput{Req: withTemp(t, f(0.7)), Policy: Policy{Enabled: true, AllowNonzeroTemperature: true}, MaxInputChars: 100}, ""},
 		{"oversized", LookupInput{Req: decode(t, base), Policy: on, MaxInputChars: 10}, ReasonOversized},
 		{"exactly at the limit", LookupInput{Req: decode(t, base), Policy: on, MaxInputChars: InputChars(decode(t, base))}, ""},
+		{"unsupported field", LookupInput{Req: decode(t, strings.Replace(base, `"model":"m"`, `"model":"m","tools":[]`, 1)), Policy: on, MaxInputChars: 100}, ReasonInvalid},
+		{"n=2", LookupInput{Req: decode(t, strings.Replace(base, `"model":"m"`, `"model":"m","n":2`, 1)), Policy: on, MaxInputChars: 100}, ReasonInvalid},
+		{"tool role", LookupInput{Req: decode(t, strings.Replace(base, `"role":"user"`, `"role":"tool"`, 1)), Policy: on, MaxInputChars: 100}, ReasonInvalid},
 		{"disabled wins over header", LookupInput{Req: decode(t, base), Header: "bypass", MaxInputChars: 100}, ReasonDisabled},
 	}
 	for _, tc := range cases {

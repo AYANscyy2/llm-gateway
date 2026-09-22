@@ -141,6 +141,7 @@ func (m *Mock) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/messages", m.anthropicMessages)
 	mux.HandleFunc("POST /v1/chat/completions", m.openaiChatCompletions)
+	mux.HandleFunc("POST /v1/embeddings", m.openaiEmbeddings)
 	mux.HandleFunc("POST /mock/scripts", m.adminScripts)
 	mux.HandleFunc("GET /mock/calls", m.adminCalls)
 	return mux

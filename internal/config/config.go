@@ -111,6 +111,18 @@ type Cache struct {
 	// Embedding configures the semantic tier. Required when any model
 	// enables the cache.
 	Embedding Embedding `yaml:"embedding"`
+	ANN       ANN       `yaml:"ann"`
+}
+
+// ANN tunes the HNSW scan behind semantic lookups (see store.GetSemantic).
+type ANN struct {
+	// EFSearch is the candidate list size per scan; higher is slower and
+	// more accurate. pgvector's default is 40.
+	EFSearch int `yaml:"ef_search"`
+	// MaxScanTuples bounds an iterative scan that keeps finding rows the
+	// key/params filter rejects; past it the lookup is a miss. pgvector's
+	// default is 20000.
+	MaxScanTuples int `yaml:"max_scan_tuples"`
 }
 
 // Embedding names the model that turns requests into vectors.
@@ -220,6 +232,8 @@ const (
 	defaultCacheThreshold    = 0.95
 	defaultEmbeddingTimeout  = 2 * time.Second
 	defaultEmbeddingMaxInput = 32_000
+	defaultANNEFSearch       = 40
+	defaultANNMaxScanTuples  = 20_000
 	// maxRetryAttempts keeps a misconfigured chain from hammering an
 	// upstream for minutes on one client request.
 	maxRetryAttempts = 10
@@ -446,11 +460,21 @@ func validateCache(c *Cache, required bool, providers map[string]Provider) []err
 	case c.WriteQueue < 0:
 		errs = append(errs, errors.New("cache.write_queue must be positive"))
 	}
-	switch {
-	case c.Embedding.MaxInputChars == 0:
-		c.Embedding.MaxInputChars = defaultEmbeddingMaxInput
-	case c.Embedding.MaxInputChars < 0:
-		errs = append(errs, errors.New("cache.embedding.max_input_chars must be positive"))
+	for _, n := range []struct {
+		name string
+		dst  *int
+		def  int
+	}{
+		{"embedding.max_input_chars", &c.Embedding.MaxInputChars, defaultEmbeddingMaxInput},
+		{"ann.ef_search", &c.ANN.EFSearch, defaultANNEFSearch},
+		{"ann.max_scan_tuples", &c.ANN.MaxScanTuples, defaultANNMaxScanTuples},
+	} {
+		switch {
+		case *n.dst == 0:
+			*n.dst = n.def
+		case *n.dst < 0:
+			errs = append(errs, fmt.Errorf("cache.%s must be positive", n.name))
+		}
 	}
 	if !required {
 		return errs

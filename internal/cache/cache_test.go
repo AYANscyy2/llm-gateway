@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"llmgw/internal/mockprovider"
 	"llmgw/internal/openai"
+	"llmgw/internal/provider"
 	"llmgw/internal/testutil"
 )
 
@@ -20,11 +22,13 @@ type fakeStore struct {
 	entries map[[2]any]*Entry
 	nextID  int64
 	fail    error
-	block   chan struct{} // if set, GetExact waits on it (or ctx)
-	puts    int
-	hits    map[int64]int
-	sweeps  []time.Time
-	expired int // rows DeleteExpired pretends to find, decremented per batch
+	// failSemanticOnly makes GetSemantic fail while GetExact still works.
+	failSemanticOnly error
+	block            chan struct{} // if set, GetExact waits on it (or ctx)
+	puts             int
+	hits             map[int64]int
+	sweeps           []time.Time
+	expired          int // rows DeleteExpired pretends to find, decremented per batch
 }
 
 func newFakeStore() *fakeStore {
@@ -50,6 +54,33 @@ func (f *fakeStore) GetExact(ctx context.Context, keyID int64, requestHash strin
 	}
 	cp := *e
 	return &cp, nil
+}
+
+// GetSemantic is a brute-force scan; the real one is an HNSW query.
+func (f *fakeStore) GetSemantic(ctx context.Context, q SemanticQuery) (*Entry, float64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail != nil {
+		return nil, 0, f.fail
+	}
+	if f.failSemanticOnly != nil {
+		return nil, 0, f.failSemanticOnly
+	}
+	var best *Entry
+	bestSim := -2.0
+	for _, e := range f.entries {
+		if e.KeyID != q.KeyID || e.Model != q.Model || e.ParamsHash != q.ParamsHash || e.EmbeddingModel != q.EmbeddingModel || !e.ExpiresAt.After(q.Now) {
+			continue
+		}
+		if sim := mockprovider.Cosine(e.Embedding, q.Vector); sim > bestSim {
+			cp := *e
+			best, bestSim = &cp, sim
+		}
+	}
+	if best == nil {
+		return nil, 0, nil
+	}
+	return best, bestSim, nil
 }
 
 func (f *fakeStore) PutEntry(ctx context.Context, e Entry) error {
@@ -348,5 +379,146 @@ func TestHitCountQueued(t *testing.T) {
 			t.Fatalf("hit_count for %d = %d, want 1", r.Entry.ID, n)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// fakeEmbedder uses the mock's geometry directly; fail/delay drive the
+// error paths.
+type fakeEmbedder struct {
+	dims  int
+	fail  error
+	delay time.Duration
+	calls int
+	mu    sync.Mutex
+}
+
+func (f *fakeEmbedder) Embed(ctx context.Context, model, input string, dims int) (provider.Embedding, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return provider.Embedding{}, provider.ErrUpstreamTimeout
+		}
+	}
+	if f.fail != nil {
+		return provider.Embedding{}, f.fail
+	}
+	d := f.dims
+	if d == 0 {
+		d = dims
+	}
+	return provider.Embedding{Vector: mockprovider.Embed(input, d), Tokens: len(strings.Fields(input))}, nil
+}
+
+func semanticCache(t *testing.T, st *fakeStore, emb *fakeEmbedder) *Cache {
+	t.Helper()
+	c := New(Options{Store: st, JanitorInterval: time.Hour, Embedder: emb, EmbeddingModel: "emb", Dims: 64, EmbeddingTimeout: 50 * time.Millisecond})
+	run(t, c)
+	return c
+}
+
+func semReq(t *testing.T, content string) *openai.ChatRequest {
+	t.Helper()
+	return decode(t, `{"model":"m","messages":[{"role":"user","content":"`+content+`"}],"temperature":0}`)
+}
+
+func TestSemanticTier(t *testing.T) {
+	testutil.NoLeaks(t)
+	st := newFakeStore()
+	emb := &fakeEmbedder{}
+	c := semanticCache(t, st, emb)
+	ctx := context.Background()
+	pol := Policy{Enabled: true, TTL: time.Hour, Threshold: 0.95}
+
+	// A miss carries the vector so the write can reuse it.
+	orig := semReq(t, "@group=g what is 2+2")
+	r := c.Lookup(ctx, 1, orig, pol, "")
+	if r.Tier != Miss || len(r.Embedding.Vector) != 64 || r.Embedding.Tokens != 4 {
+		t.Fatalf("miss: %+v", r)
+	}
+	e := entryFor(orig, 1, time.Now())
+	e.EmbeddingModel, e.Embedding = "emb", r.Embedding.Vector
+	c.Put(ctx, e)
+	st.waitPuts(t, 1)
+
+	cases := []struct {
+		name    string
+		content string
+		keyID   int64
+		tier    Tier
+	}{
+		{"exact repeat skips embedding", "@group=g what is 2+2", 1, ExactHit},
+		{"just above threshold", "@group=g @dist=0.04 what's two plus two", 1, SemanticHit},
+		{"just below threshold", "@group=g @dist=0.06 what's two plus two", 1, Miss},
+		{"other group", "@group=h what is 2+2 really", 1, Miss},
+		{"other key", "@group=g @dist=0.04 what's two plus two", 2, Miss},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := emb.calls
+			r := c.Lookup(ctx, tc.keyID, semReq(t, tc.content), pol, "")
+			if r.Tier != tc.tier {
+				t.Fatalf("tier %s (sim %.4f), want %s", r.Tier, r.Similarity, tc.tier)
+			}
+			if tc.tier == SemanticHit && (r.Similarity < 0.95 || r.Similarity > 0.97 || r.Entry.Response.Choices[0].Message.Content != "four") {
+				t.Errorf("hit: sim %.4f entry %+v", r.Similarity, r.Entry)
+			}
+			if embedded := emb.calls-before == 1; embedded == (tc.tier == ExactHit) {
+				t.Errorf("embedder called: %v", embedded)
+			}
+		})
+	}
+	// Same messages, different params: the params_hash filter keeps them apart.
+	other := decode(t, `{"model":"m","messages":[{"role":"user","content":"@group=g @dist=0.01 x"}],"temperature":0,"max_tokens":5}`)
+	if r := c.Lookup(ctx, 1, other, pol, ""); r.Tier != Miss {
+		t.Errorf("different params should miss: %+v", r)
+	}
+	if m := c.Metrics(); m.Get(MetricExactHits) != 1 || m.Get(MetricSemanticHits) != 1 || m.Get(MetricMisses) != 5 {
+		t.Errorf("counters: %s", m.Var())
+	}
+}
+
+func TestSemanticTierNeverFails(t *testing.T) {
+	testutil.NoLeaks(t)
+	ctx := context.Background()
+	pol := Policy{Enabled: true, TTL: time.Hour, Threshold: 0.9}
+	req := semReq(t, "@group=g hello")
+	cases := []struct {
+		name   string
+		emb    *fakeEmbedder
+		store  error
+		reason string
+	}{
+		{"embedding error", &fakeEmbedder{fail: &provider.UpstreamError{Status: 500}}, nil, ReasonEmbeddingError},
+		{"embedding timeout", &fakeEmbedder{delay: time.Second}, nil, ReasonEmbeddingError},
+		{"wrong dimension", &fakeEmbedder{dims: 8}, nil, ReasonEmbeddingError},
+		{"semantic store error", &fakeEmbedder{}, errors.New("db down"), ReasonStoreError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newFakeStore()
+			c := semanticCache(t, st, tc.emb)
+			if tc.store != nil {
+				// Exact lookup must succeed for the semantic tier to run.
+				st.failSemanticOnly = tc.store
+			}
+			start := time.Now()
+			r := c.Lookup(ctx, 1, req, pol, "")
+			if r.Tier != Bypass || r.Reason != tc.reason || r.Key.RequestHash == "" {
+				t.Errorf("got %+v", r)
+			}
+			if time.Since(start) > 500*time.Millisecond {
+				t.Error("lookup blocked past the embedding timeout")
+			}
+			if c.Metrics().Bypasses(tc.reason) != 1 {
+				t.Errorf("bypass.%s not counted", tc.reason)
+			}
+			if tc.reason == ReasonEmbeddingError && c.Metrics().Get(MetricEmbeddingErrors) != 1 {
+				t.Error("embedding_errors not counted")
+			}
+		})
 	}
 }

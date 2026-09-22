@@ -42,6 +42,12 @@ cache:
     timeout: 2s
     max_input_chars: 32000
     pricing: {input_per_million_usd: 0.02}
+  # HNSW scan bounds for the semantic lookup (pgvector defaults). Lookups
+  # run with hnsw.iterative_scan so a key's entry buried under other keys'
+  # vectors is still found, up to max_scan_tuples examined.
+  ann:
+    ef_search: 40
+    max_scan_tuples: 20000
 
 # type: anthropic speaks the Messages API; type: openai speaks the Chat
 # Completions API (OpenAI, vLLM, ...). The mock serves both.
@@ -68,7 +74,7 @@ models:
     cache:
       enabled: true
       ttl: 1h
-      threshold: 0.95   # provisional until scripts/eval-threshold is run (Phase 6b)
+      threshold: 0.95   # PROVISIONAL: not yet measured; run scripts/eval-threshold with a real key (DECISIONS #30)
       allow_nonzero_temperature: false
     targets:
       - provider: openai-mock

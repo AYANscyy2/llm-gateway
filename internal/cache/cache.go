@@ -2,12 +2,14 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	"llmgw/internal/middleware"
 	"llmgw/internal/openai"
+	"llmgw/internal/provider"
 )
 
 // Entry is one stored response.
@@ -22,6 +24,25 @@ type Entry struct {
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	HitCount    int
+	// EmbeddingModel and Embedding are set together or not at all; an
+	// entry without them is visible to the exact tier only.
+	EmbeddingModel string
+	Embedding      []float32
+}
+
+// SemanticQuery is a nearest-neighbour lookup scoped to one key and one
+// exact parameter set. Only entries embedded by EmbeddingModel are
+// candidates, so vectors from different models are never compared.
+type SemanticQuery struct {
+	KeyID          int64
+	Model          string
+	ParamsHash     string
+	EmbeddingModel string
+	Vector         []float32
+	Now            time.Time
+	// EFSearch and MaxScanTuples tune the HNSW scan (see store.GetSemantic).
+	EFSearch      int
+	MaxScanTuples int
 }
 
 // Store is the persistence the cache needs; *store.Store implements it.
@@ -29,6 +50,9 @@ type Entry struct {
 // clock, never the database's.
 type Store interface {
 	GetExact(ctx context.Context, keyID int64, requestHash string, now time.Time) (*Entry, error)
+	// GetSemantic returns the nearest live candidate and its cosine
+	// similarity, or nil. The threshold is applied by the caller.
+	GetSemantic(ctx context.Context, q SemanticQuery) (*Entry, float64, error)
 	PutEntry(ctx context.Context, e Entry) error
 	IncrementHits(ctx context.Context, id int64) error
 	DeleteExpired(ctx context.Context, now time.Time, limit int) (int, error)
@@ -46,13 +70,16 @@ const (
 
 // Result is what Lookup found. On a hit Entry is set; on a miss Key is
 // set so the handler can write the entry afterwards without re-hashing;
-// on a bypass Reason says why.
+// on a bypass Reason says why. Embedding is whatever the semantic tier
+// computed (on a miss, the vector the write reuses; on any outcome, the
+// tokens the key is billed for).
 type Result struct {
 	Tier       Tier
 	Reason     string
 	Key        Key
 	Entry      *Entry
 	Similarity float64
+	Embedding  provider.Embedding
 }
 
 // Hit reports whether the request can be served from Result.Entry.
@@ -74,6 +101,13 @@ type Options struct {
 	SweepBatch      int
 	// MaxInputChars is the embedding input limit (see Eligible).
 	MaxInputChars int
+	// Embedder enables the semantic tier; nil leaves only the exact tier.
+	Embedder         provider.Embedder
+	EmbeddingModel   string
+	Dims             int
+	EmbeddingTimeout time.Duration
+	EFSearch         int
+	MaxScanTuples    int
 }
 
 const (
@@ -82,6 +116,7 @@ const (
 	defaultJanitorInterval = time.Minute
 	defaultSweepBatch      = 1000
 	defaultMaxInputChars   = 32_000
+	defaultEmbedTimeout    = 2 * time.Second
 	// writeTimeout bounds one queued write; the request it belongs to is
 	// long gone, so this is the only deadline it has.
 	writeTimeout = 5 * time.Second
@@ -119,6 +154,9 @@ func New(opts Options) *Cache {
 	if opts.MaxInputChars <= 0 {
 		opts.MaxInputChars = defaultMaxInputChars
 	}
+	if opts.EmbeddingTimeout <= 0 {
+		opts.EmbeddingTimeout = defaultEmbedTimeout
+	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -142,10 +180,11 @@ func (c *Cache) Metrics() *Metrics {
 	return c.metrics
 }
 
-// Lookup decides eligibility and consults the exact tier. It never fails:
-// a store error or timeout becomes a bypass, logged and counted, and the
-// caller serves from upstream. keyID scopes the lookup; an entry written
-// under another key is invisible.
+// Lookup decides eligibility and consults the tiers in order: exact,
+// then (if an Embedder is configured) semantic. It never fails: a store
+// or embedding error or timeout becomes a bypass, logged and counted,
+// and the caller serves from upstream. keyID scopes every query; an
+// entry written under another key is invisible.
 func (c *Cache) Lookup(ctx context.Context, keyID int64, req *openai.ChatRequest, policy Policy, header string) Result {
 	if c == nil {
 		return Result{Tier: Bypass, Reason: ReasonDisabled}
@@ -159,17 +198,57 @@ func (c *Cache) Lookup(ctx context.Context, keyID int64, req *openai.ChatRequest
 	defer cancel()
 	e, err := c.store.GetExact(lctx, keyID, key.RequestHash, c.now())
 	if err != nil {
-		c.logger.WarnContext(ctx, "cache lookup failed, bypassing", slog.String("err", err.Error()))
-		c.metrics.addBypass(ReasonStoreError)
-		return Result{Tier: Bypass, Reason: ReasonStoreError, Key: key}
+		return c.bypass(ctx, ReasonStoreError, key, "cache lookup failed, bypassing", err)
 	}
 	if e != nil {
 		c.metrics.add(MetricExactHits)
 		c.enqueue(ctx, job{hitID: e.ID})
 		return Result{Tier: ExactHit, Key: key, Entry: e}
 	}
+	if c.opts.Embedder == nil {
+		c.metrics.add(MetricMisses)
+		return Result{Tier: Miss, Key: key}
+	}
+
+	// Semantic tier. The embedding call gets its own short deadline: it
+	// is a paid network hop on the request path, and an embedding
+	// provider that is slow must not make the gateway slow.
+	ectx, ecancel := context.WithTimeout(ctx, c.opts.EmbeddingTimeout)
+	emb, err := c.opts.Embedder.Embed(ectx, c.opts.EmbeddingModel, EmbeddingInput(req), c.opts.Dims)
+	ecancel()
+	if err == nil && len(emb.Vector) != c.opts.Dims {
+		err = fmt.Errorf("embedding has %d dimensions, want %d", len(emb.Vector), c.opts.Dims)
+	}
+	if err != nil {
+		c.metrics.add(MetricEmbeddingErrors)
+		r := c.bypass(ctx, ReasonEmbeddingError, key, "embedding failed, bypassing", err)
+		r.Embedding.Tokens = emb.Tokens
+		return r
+	}
+	sctx, scancel := context.WithTimeout(ctx, c.opts.LookupTimeout)
+	defer scancel()
+	cand, sim, err := c.store.GetSemantic(sctx, SemanticQuery{
+		KeyID: keyID, Model: req.Model, ParamsHash: key.ParamsHash, EmbeddingModel: c.opts.EmbeddingModel,
+		Vector: emb.Vector, Now: c.now(), EFSearch: c.opts.EFSearch, MaxScanTuples: c.opts.MaxScanTuples,
+	})
+	if err != nil {
+		r := c.bypass(ctx, ReasonStoreError, key, "cache semantic lookup failed, bypassing", err)
+		r.Embedding = emb
+		return r
+	}
+	if cand != nil && sim >= policy.Threshold {
+		c.metrics.add(MetricSemanticHits)
+		c.enqueue(ctx, job{hitID: cand.ID})
+		return Result{Tier: SemanticHit, Key: key, Entry: cand, Similarity: sim, Embedding: emb}
+	}
 	c.metrics.add(MetricMisses)
-	return Result{Tier: Miss, Key: key}
+	return Result{Tier: Miss, Key: key, Embedding: emb}
+}
+
+func (c *Cache) bypass(ctx context.Context, reason string, key Key, msg string, err error) Result {
+	c.logger.WarnContext(ctx, msg, slog.String("reason", reason), slog.String("err", err.Error()))
+	c.metrics.addBypass(reason)
+	return Result{Tier: Bypass, Reason: reason, Key: key}
 }
 
 // Put queues an entry for writing. It returns immediately; the write

@@ -174,3 +174,16 @@ both owned by `Cache.Run` started from main. Pricing per target in
 nano-USD; `usage_events` gains cache_result/cost/saved_cost columns.
 Migration 0004 creates the full table incl. `vector(1536)` + HNSW; dims
 checked at startup. Details: DECISIONS #24–#27.
+
+### Phase 6b (approved 2026-09-22)
+Semantic tier: `provider.Embedder` (openaicompat `/v1/embeddings`,
+sends `dimensions`), embed once per exact miss under its own timeout,
+vector reused for the write. `store.GetSemantic`: read-only tx,
+`set_config` of `hnsw.iterative_scan=relaxed_order` / `ef_search` /
+`max_scan_tuples` (`cache.ann`), threshold applied in Go. pgvector-go
+(+ `/pgx` submodule) binary codec via `AfterConnect`, tolerant of a
+pre-migration DB; `Migrate` resets the pool. Shared
+`provider.ValidateRequest` runs before lookup (bypass
+`invalid_request`). Mock `/v1/embeddings` with `@group=`/`@dist=`
+geometry. `scripts/eval-threshold` (manual, needs a key); default
+threshold 0.95 is provisional. Details: DECISIONS #28–#30.

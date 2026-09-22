@@ -772,3 +772,127 @@ dependency; two concurrent misses currently both go upstream and the
 last write wins). Staleness when a provider silently updates a model
 under the same name: the TTL is the only bound, and there is no signal
 to invalidate on.
+
+## 28. Semantic tier: embed once per miss, iterative HNSW scan under the key filter (Phase 6b)
+
+**Context.** On an exact miss the cache asks whether a near-duplicate
+exists. That needs an embedding (a paid call on the request path) and a
+nearest-neighbour query that respects the key/model/params scope. The
+scope is the hard part: pgvector's HNSW scan collects `ef_search`
+nearest vectors first and applies `WHERE` afterwards, so a key whose one
+relevant row sits behind hundreds of other keys' closer vectors gets an
+empty result — a false miss that grows with tenant count.
+
+**Decision.** `cache.Lookup` embeds the canonical message list (#25)
+through `provider.Embedder` under its own deadline
+(`cache.embedding.timeout`, 2 s), rejects a vector of the wrong
+dimension, and runs `store.GetSemantic`: a read-only transaction that
+sets `hnsw.iterative_scan = relaxed_order`, `hnsw.ef_search` and
+`hnsw.max_scan_tuples` via `set_config(..., true)` (transaction-local,
+parameterizable, no string-built `SET`), then `ORDER BY embedding <=> $1
+... WHERE key_id, model, params_hash, embedding_model, expires_at LIMIT
+1`. The threshold is applied in Go against `1 − distance`. Iterative
+scan keeps walking the graph until a row passes the filter or
+`max_scan_tuples` have been examined; the bound is the latency ceiling,
+and past it the result is a miss, never a wrong hit. `relaxed_order` is
+enough because a marginally out-of-order candidate can only lower the
+similarity that is then threshold-checked. The vector from the lookup
+rides on `Result.Embedding` to the async write, so a miss embeds exactly
+once (`TestCacheSemanticHit` counts the calls). Embedding tokens and
+cost are on every usage row that embedded, hit or miss.
+
+Any embedding failure, timeout or dimension mismatch is a bypass
+(`embedding_error`, counted twice: as a bypass reason and in
+`embedding_errors`) and the request goes upstream unwritten. Requests
+that `provider.ValidateRequest` rejects (unsupported field, `n != 1`,
+tool roles) are bypassed *before* embedding (`invalid_request`): a cached
+answer would hide their 400, and their embedding would be billed to a
+request that leaves no usage row. That validation was duplicated in both
+adapters and is now shared.
+
+`TestCacheSemanticRecallUnderFilter` builds the bad case (400 rows of
+key A nearer to the query than key B's target, plus 400 unrelated rows of
+key B so the planner picks HNSW at all) and includes a control run with
+iterative scan off that must miss, with `EXPLAIN` asserting the HNSW
+index was used; a test whose control cannot fail proves nothing. A
+finding from writing it: for a key with few rows the planner never
+touches HNSW — it walks the `(key_id, request_hash)` B-tree and sorts
+exactly — so the filtered-ANN problem only exists for keys with enough
+rows to make the vector index the cheaper plan.
+
+**Rejected.** Partial HNSW indexes per key: keys are created at runtime.
+A large `LIMIT` post-filtered in Go: unbounded transfer and still wrong
+when one tenant dominates the neighbourhood. `strict_order`: exact
+ordering for a `LIMIT 1` we threshold anyway, at a materialization cost.
+
+**Consequences.** `x-llmgw-cache-similarity` (4 decimals) on semantic
+hits; `usage_events.cache_similarity` set. `pgvector-go` (plus its `pgx`
+submodule) is the codec: `[]float32` goes over the wire as binary, 4
+bytes per element, instead of a 15 KB text literal per lookup. pgx type
+maps are per connection, so registration is an `AfterConnect` hook;
+because the same pool runs migrations, the hook tolerates a database
+where the `vector` type does not exist yet, and `Migrate` resets the pool
+after applying anything so later connections register. Proven by the
+fresh-volume smoke run.
+
+## 29. The mock's embeddings have controllable geometry (Phase 6b)
+
+**Context.** Hash-seeded random vectors are nearly orthogonal to each
+other in 1536 dimensions, so they can express "different" but never
+"near duplicate", and a threshold test needs both sides of the line.
+
+**Decision.** `POST /v1/embeddings` on the mock reads tags out of the
+input text: `@group=NAME` selects a hash-seeded unit centroid, and
+`@dist=D` places the vector at cosine similarity exactly `1 − D` from it
+(`v = (1−D)·c + √(1−(1−D)²)·p`, `p` a hash-seeded direction made
+orthogonal to `c`). Inputs without a tag get their own hash-seeded unit
+vector. The geometry is exported (`mockprovider.Embed`, `Cosine`) so
+store tests seed rows with the same vectors the endpoint would produce.
+`dimensions` is honored; `X-Mock-Status` / `X-Mock-Latency` and scripts
+keyed by the embedding model name drive the error and timeout tests.
+
+**Rejected.** A lookup table of canned vectors per phrase: every new
+test case needs a new vector, and the similarity between two entries is
+whatever the table says rather than something the test can state.
+
+**Consequences.** Threshold-boundary tests are exact (`0.04` → hit at
+0.95, `0.06` → miss). Two members of one group at `d1`, `d2` sit at
+`≈ (1−d1)(1−d2)` from each other, which the recall test relies on.
+
+## 30. The default threshold is provisional; the evaluation is a script, not a test (Phase 6b)
+
+**Context.** Mock-embedding tests prove the mechanics — hashing,
+scoping, expiry, thresholding, recall under filter — and nothing about
+where the threshold should sit for real language. That depends on the
+embedding model and the prompts, and measuring it costs money.
+
+**Decision.** `scripts/eval-threshold` embeds a labeled set of
+paraphrase pairs and near-miss pairs (`"2+2"` vs `"2+3"`,
+`"Fahrenheit to Celsius"` vs `"Celsius to Fahrenheit"`, `"increase the
+timeout"` vs `"decrease the timeout"`) exactly the way the gateway does
+and reports precision/recall/F1 per threshold from 0.80 to 0.99. It
+requires `OPENAI_API_KEY`, is run by hand, and is never part of `docker
+compose up` or `make verify`; only its scoring function has a unit test.
+The rule for reading it: a cache must never serve a wrong answer, so
+pick the lowest threshold with zero false hits and then look at recall.
+
+**The shipped default, `threshold: 0.95`, has not been measured.** No
+embedding key was available when this phase was built. It is a
+conservative starting point (published cosine similarities for
+`text-embedding-3-small` paraphrases typically sit in the low-to-mid
+0.9s, and near-miss pairs that differ by one number can also land
+there, which is why a measurement is needed rather than a guess).
+Until a run of the script is pasted here, config.yaml and this entry
+both say provisional. When it is run: record the model, dimensions,
+date, and the table, and set the default to what the rule above gives.
+
+**Rejected.** Shipping without the script and calling 0.95 "the"
+threshold. Making the evaluation an integration test: it would need a
+key in CI and would turn a judgment call into a pass/fail line.
+
+**Consequences.** `allow_nonzero_temperature` and the threshold are
+per-route, so a route that tolerates near-miss risk can set 0.90 while a
+route that must not can set 0.98, without a global decision.
+
+**Out of scope (unchanged from #27).** Singleflight coalescing of
+concurrent identical misses; staleness under silent model updates.

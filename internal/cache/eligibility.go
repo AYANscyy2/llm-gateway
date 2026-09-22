@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"llmgw/internal/openai"
+	"llmgw/internal/provider"
 	"llmgw/internal/usage"
 )
 
@@ -21,16 +22,22 @@ const BypassHeader = "x-llmgw-cache"
 // Bypass reasons. They are the expvar keys under bypass.* and appear in
 // logs; the client only ever sees "bypass".
 const (
-	ReasonDisabled     = "disabled"
-	ReasonHeader       = "header"
-	ReasonTemperature  = "temperature"
-	ReasonOversized    = "oversized"
-	ReasonStoreError   = "store_error"
-	ReasonCrossModel   = "cross_model"
-	ReasonFinishReason = "finish_reason"
-	ReasonIncomplete   = "incomplete"
-	ReasonPartialUsage = "partial_usage"
-	ReasonEmpty        = "empty"
+	ReasonDisabled = "disabled"
+	// ReasonInvalid: the request would be rejected upstream (unsupported
+	// field, n != 1, bad role); serving it from the cache would hide that.
+	ReasonInvalid     = "invalid_request"
+	ReasonHeader      = "header"
+	ReasonTemperature = "temperature"
+	ReasonOversized   = "oversized"
+	ReasonStoreError  = "store_error"
+	// ReasonEmbeddingError covers embedding call failures, timeouts and a
+	// vector of the wrong dimension.
+	ReasonEmbeddingError = "embedding_error"
+	ReasonCrossModel     = "cross_model"
+	ReasonFinishReason   = "finish_reason"
+	ReasonIncomplete     = "incomplete"
+	ReasonPartialUsage   = "partial_usage"
+	ReasonEmpty          = "empty"
 )
 
 // LookupInput is what the lookup-side rules see.
@@ -50,6 +57,8 @@ func Eligible(in LookupInput) string {
 	switch {
 	case !in.Policy.Enabled:
 		return ReasonDisabled
+	case provider.ValidateRequest(in.Req) != nil:
+		return ReasonInvalid
 	case in.Header == "bypass":
 		return ReasonHeader
 	case in.Req.Temperature != nil && *in.Req.Temperature > 0 && !in.Policy.AllowNonzeroTemperature:

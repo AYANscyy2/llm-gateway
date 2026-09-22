@@ -104,7 +104,7 @@ func serve() error {
 		}
 	}
 	limiter := ratelimit.New(ratelimit.Options{})
-	rc, err := newCache(context.Background(), cfg, st, logger)
+	rc, err := newCache(context.Background(), cfg, st, providers, logger)
 	if err != nil {
 		return err
 	}
@@ -149,7 +149,7 @@ func serve() error {
 // checking that the configured embedding dimension matches the column
 // the migration created: a mismatch would make every vector write fail
 // later, at request time, which is the wrong time to find out.
-func newCache(ctx context.Context, cfg *config.Config, st *store.Store, logger *slog.Logger) (*cache.Cache, error) {
+func newCache(ctx context.Context, cfg *config.Config, st *store.Store, providers map[string]provider.Provider, logger *slog.Logger) (*cache.Cache, error) {
 	enabled := false
 	for _, m := range cfg.Models {
 		enabled = enabled || m.Cache.Enabled
@@ -167,12 +167,21 @@ func newCache(ctx context.Context, cfg *config.Config, st *store.Store, logger *
 		return nil, fmt.Errorf("cache.embedding.dims is %d but cache_entries.embedding is vector(%d); changing the dimension is a migration",
 			cfg.Cache.Embedding.Dims, dims)
 	}
+	// Config validation guarantees the provider exists and is the OpenAI
+	// type, whose adapter is the one that implements Embedder.
+	emb := cfg.Cache.Embedding
+	embedder, ok := providers[emb.Provider].(provider.Embedder)
+	if !ok {
+		return nil, fmt.Errorf("cache.embedding.provider %q does not support embeddings", emb.Provider)
+	}
 	metrics := cache.NewMetrics()
 	metrics.Publish("llmgw_cache")
 	return cache.New(cache.Options{
 		Store: st, Now: time.Now, Logger: logger, Metrics: metrics,
 		LookupTimeout: cfg.Cache.LookupTimeout, QueueSize: cfg.Cache.WriteQueue,
-		JanitorInterval: cfg.Cache.JanitorInterval, MaxInputChars: cfg.Cache.Embedding.MaxInputChars,
+		JanitorInterval: cfg.Cache.JanitorInterval, MaxInputChars: emb.MaxInputChars,
+		Embedder: embedder, EmbeddingModel: emb.Model, Dims: emb.Dims, EmbeddingTimeout: emb.Timeout,
+		EFSearch: cfg.Cache.ANN.EFSearch, MaxScanTuples: cfg.Cache.ANN.MaxScanTuples,
 	}), nil
 }
 

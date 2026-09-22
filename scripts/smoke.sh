@@ -91,8 +91,32 @@ grep -q '"role":"assistant"' "$body" && grep -q '"finish_reason":"stop"' "$body"
 status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" -H 'x-llmgw-cache: bypass' \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hello"}],"max_tokens":16}' "$GW/v1/chat/completions")
 grep -qi '^x-llmgw-cache: bypass' "$hdrs" || { echo "FAIL: x-llmgw-cache: bypass not honored"; exit 1; }
+# Semantic tier: the mock's @group/@dist tags place the second prompt at
+# cosine 0.97 from the first, above the 0.95 threshold, so it hits without
+# an exact match; a distant paraphrase misses.
+status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" -H 'X-Request-ID: smoke-sem-miss' \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"@group=smoke what is 2+2"}],"max_tokens":16}' "$GW/v1/chat/completions")
+[ "$status" = "200" ] && grep -qi '^x-llmgw-cache: miss' "$hdrs" || { echo "FAIL: semantic priming request: $status $(grep -i x-llmgw-cache "$hdrs")"; exit 1; }
+for _ in $(seq 1 20); do
+  status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" -H 'X-Request-ID: smoke-sem-hit' \
+    -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"@group=smoke @dist=0.03 what is two plus two"}],"max_tokens":16}' "$GW/v1/chat/completions")
+  if grep -qi '^x-llmgw-cache: semantic-hit' "$hdrs"; then break; fi
+  sleep 0.2
+done
+echo "semantic status: $status $(grep -iE '^x-llmgw-(cache|cache-similarity|provider)' "$hdrs" | tr -d '\r' | tr '\n' ' ')"
+grep -qi '^x-llmgw-cache: semantic-hit' "$hdrs" || { echo "FAIL: expected a semantic hit"; exit 1; }
+grep -qi '^x-llmgw-cache-similarity: 0.97' "$hdrs" || { echo "FAIL: expected similarity 0.97xx"; exit 1; }
+status=$(curl -sS -o "$body" -D "$hdrs" -w '%{http_code}' -H 'Content-Type: application/json' -H "$AUTH" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"@group=smoke @dist=0.2 something else entirely"}],"max_tokens":16}' "$GW/v1/chat/completions")
+grep -qi '^x-llmgw-cache: miss' "$hdrs" || { echo "FAIL: distant prompt should miss"; exit 1; }
+rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+  "SELECT count(*) FROM usage_events WHERE request_id='smoke-sem-hit' AND status='cache_hit' AND cache_result='semantic-hit' AND cache_similarity > 0.95 AND embedding_tokens > 0 AND embedding_cost_nanousd > 0 AND saved_cost_nanousd > 0")
+[ "$rows" = "1" ] || { echo "FAIL: expected a semantic-hit usage row with embedding cost, got '$rows'"; exit 1; }
+rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+  "SELECT count(*) FROM cache_entries WHERE embedding IS NOT NULL AND embedding_model='text-embedding-3-small'")
+[ "$rows" -ge 1 ] || { echo "FAIL: expected stored embeddings, got '$rows'"; exit 1; }
 curl -fsS "$GW/debug/vars" > "$body"
-grep -q '"llmgw_cache"' "$body" && grep -q '"exact_hits": [1-9]' "$body" || { echo "FAIL: /debug/vars lacks cache counters: $(head -c 300 "$body")"; exit 1; }
+grep -q '"llmgw_cache"' "$body" && grep -q '"exact_hits": [1-9]' "$body" && grep -q '"semantic_hits": [1-9]' "$body" || { echo "FAIL: /debug/vars lacks cache counters: $(head -c 300 "$body")"; exit 1; }
 rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
   "SELECT count(*) FROM usage_events WHERE request_id='smoke-cache-hit' AND status='cache_hit' AND cache_result='exact-hit' AND provider='cache' AND prompt_tokens=0 AND completion_tokens=0 AND cost_nanousd=0 AND saved_cost_nanousd>0 AND attempts=0")
 [ "$rows" = "1" ] || { echo "FAIL: expected a cache_hit usage row with saved cost, got '$rows'"; exit 1; }

@@ -52,6 +52,29 @@ func (m *memStore) GetExact(_ context.Context, keyID int64, requestHash string, 
 	return &e, nil
 }
 
+func (m *memStore) GetSemantic(_ context.Context, q cache.SemanticQuery) (*cache.Entry, float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fail != nil {
+		return nil, 0, m.fail
+	}
+	var best *cache.Entry
+	bestSim := -2.0
+	for _, e := range m.entries {
+		if e.KeyID != q.KeyID || e.Model != q.Model || e.ParamsHash != q.ParamsHash || e.EmbeddingModel != q.EmbeddingModel || !e.ExpiresAt.After(q.Now) {
+			continue
+		}
+		if sim := mockprovider.Cosine(e.Embedding, q.Vector); sim > bestSim {
+			cp := e
+			best, bestSim = &cp, sim
+		}
+	}
+	if best == nil {
+		return nil, 0, nil
+	}
+	return best, bestSim, nil
+}
+
 func (m *memStore) PutEntry(_ context.Context, e cache.Entry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -136,8 +159,10 @@ cache:
   embedding:
     provider: oai
     model: emb
-    dims: 1536
+    dims: 64
+    timeout: 100ms
     max_input_chars: 200
+    pricing: {input_per_million_usd: 0.02}
 providers:
   - name: oai
     type: openai
@@ -174,9 +199,15 @@ models:
 	}
 	logger := slog.New(middleware.NewLogHandler(slog.NewJSONHandler(ch.logs, nil)))
 	limiter := ratelimit.New(ratelimit.Options{Now: ch.clk.now})
+	providers := map[string]provider.Provider{
+		"oai":  openaicompat.New(ch.mock.URL, "k", 2*time.Second),
+		"mock": anthropic.New(ch.mock.URL, "k", 2*time.Second),
+	}
+	emb := cfg.Cache.Embedding
 	ch.cache = cache.New(cache.Options{
 		Store: ch.store, Now: ch.clk.now, Logger: logger, JanitorInterval: time.Hour,
-		MaxInputChars: cfg.Cache.Embedding.MaxInputChars,
+		MaxInputChars: emb.MaxInputChars, Embedder: providers["oai"].(provider.Embedder),
+		EmbeddingModel: emb.Model, Dims: emb.Dims, EmbeddingTimeout: emb.Timeout,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -188,10 +219,6 @@ models:
 		cancel()
 		<-done
 	})
-	providers := map[string]provider.Provider{
-		"oai":  openaicompat.New(ch.mock.URL, "k", 2*time.Second),
-		"mock": anthropic.New(ch.mock.URL, "k", 2*time.Second),
-	}
 	gw, err := gateway.New(cfg, providers, gateway.Deps{Keys: cacheAuth{}, Usage: ch.rec, Limiter: limiter, Sleeper: ch.sleep, Now: ch.clk.now, Cache: ch.cache}, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -541,16 +568,125 @@ func TestCacheHeaderOnEveryResponse(t *testing.T) {
 	ch := newCacheHarness(t, "")
 	resp, _ := ch.post(t, `{"model":"nope","messages":[{"role":"user","content":"x"}]}`, nil)
 	wantCache(t, resp, "bypass")
-	ch.setMock(map[string]string{mockprovider.HeaderStatus: "400"})
+	ch.m.Script("gpt-mini", step(mockprovider.HeaderStatus, "400"))
 	resp, _ = ch.post(t, cacheReq, nil)
 	if resp.StatusCode == 200 {
 		t.Fatal("expected an upstream error")
 	}
 	wantCache(t, resp, "miss")
-	ch.setMock(nil)
+	// A request upstream would reject is never looked up (or embedded):
+	// a cached answer would hide the 400, and its embedding would be
+	// billed to a request that leaves no usage row.
+	before := ch.m.Calls("emb")
 	resp, _ = ch.post(t, `{"model":"gpt-cache","messages":[{"role":"user","content":"x"}],"temperature":0,"tools":[]}`, nil)
 	if resp.StatusCode != 400 {
 		t.Fatalf("tools should still be rejected: %d", resp.StatusCode)
 	}
+	wantCache(t, resp, "bypass")
+	if ch.m.Calls("emb") != before || ch.cache.Metrics().Bypasses(cache.ReasonInvalid) != 1 {
+		t.Error("invalid request was embedded or not counted as bypass.invalid_request")
+	}
+}
+
+const semReqA = `{"model":"gpt-cache","messages":[{"role":"user","content":"@group=math what is 2+2"}],"temperature":0}`
+
+func semReqAt(dist string) string {
+	return `{"model":"gpt-cache","messages":[{"role":"user","content":"@group=math @dist=` + dist + ` what's two plus two"}],"temperature":0}`
+}
+
+func TestCacheSemanticHit(t *testing.T) {
+	testutil.NoLeaks(t)
+	ch := newCacheHarness(t, "")
+
+	resp, raw := ch.post(t, semReqA, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, raw)
+	}
 	wantCache(t, resp, "miss")
+	ch.store.waitEntries(t, 1)
+	if n := ch.m.Calls("emb"); n != 1 {
+		t.Fatalf("a miss should embed exactly once (write reuses the vector), embed calls = %d", n)
+	}
+	// Threshold 0.95 (config default): 0.96 hits, 0.94 misses.
+	resp, raw = ch.post(t, semReqAt("0.04"), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, raw)
+	}
+	wantCache(t, resp, "semantic-hit")
+	wantAttemptHeaders(t, resp.Header, "cache", "0")
+	if sim := resp.Header.Get("x-llmgw-cache-similarity"); !strings.HasPrefix(sim, "0.96") {
+		t.Errorf("x-llmgw-cache-similarity = %q, want 0.96xx", sim)
+	}
+	var r openai.ChatResponse
+	if err := json.Unmarshal(raw, &r); err != nil || !strings.HasPrefix(r.Choices[0].Message.Content, "tok0") {
+		t.Errorf("semantic hit body: %s", raw)
+	}
+	resp, _ = ch.post(t, semReqAt("0.06"), nil)
+	wantCache(t, resp, "miss")
+	// Streaming request, semantic hit, synthesized SSE.
+	got := consume(context.Background(), t, ch.gw.Client(), ch.gw.URL, strings.Replace(semReqAt("0.03"), `"temperature":0`, `"temperature":0,"stream":true`, 1), 0, nil)
+	wantCache(t, got.resp, "semantic-hit")
+	if !got.done() || !strings.HasPrefix(got.text(), "tok0") {
+		t.Errorf("stream hit: done=%v text=%q", got.done(), got.text())
+	}
+	if n := ch.m.Calls("gpt-mini"); n != 2 {
+		t.Errorf("upstream chat calls = %d, want 2 (two misses)", n)
+	}
+
+	evs := ch.rec.all()
+	if len(evs) != 4 {
+		t.Fatalf("want 4 usage rows, got %d", len(evs))
+	}
+	// Canonical input for the hit request: [{"role":"user","content":"@group=math @dist=0.04 what's two plus two"}] → 6 words.
+	hit := evs[1]
+	if hit.Status != usage.StatusCacheHit || hit.CacheResult != "semantic-hit" || hit.CacheSimilarity == nil || *hit.CacheSimilarity < 0.95 ||
+		hit.EmbeddingTokens != 6 || hit.EmbeddingCostNanoUSD != 6*20 || hit.SavedCostNanoUSD == 0 {
+		t.Errorf("semantic hit row: %+v", hit)
+	}
+	if miss := evs[0]; miss.EmbeddingTokens != 4 || miss.EmbeddingCostNanoUSD != 80 || miss.CostNanoUSD == 0 {
+		t.Errorf("miss row should bill the embedding too: %+v", miss)
+	}
+}
+
+func TestCacheEmbeddingFailureBypasses(t *testing.T) {
+	testutil.NoLeaks(t)
+	ch := newCacheHarness(t, "")
+	cases := []struct {
+		name string
+		step map[string]string
+	}{
+		{"embedding 500", step(mockprovider.HeaderStatus, "500")},
+		{"embedding timeout", step(mockprovider.HeaderLatency, "400ms")},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch.m.Script("emb", tc.step)
+			start := time.Now()
+			resp, raw := ch.post(t, semReqA, nil)
+			if resp.StatusCode != 200 {
+				t.Fatalf("%d %s", resp.StatusCode, raw)
+			}
+			wantCache(t, resp, "bypass")
+			wantAttemptHeaders(t, resp.Header, "oai", "1")
+			if took := time.Since(start); took > 300*time.Millisecond {
+				t.Errorf("request took %s; the embedding timeout is 100ms", took)
+			}
+			if got := ch.cache.Metrics().Get(cache.MetricEmbeddingErrors); got != int64(i+1) {
+				t.Errorf("embedding_errors = %d, want %d", got, i+1)
+			}
+			ev := ch.rec.all()[i]
+			if ev.CacheResult != "bypass" || ev.Status != usage.StatusCompleted || ev.EmbeddingTokens != 0 {
+				t.Errorf("usage row: %+v", ev)
+			}
+		})
+	}
+	// Nothing was written during the bypasses; the next request embeds fine and misses.
+	if ch.store.count() != 0 {
+		t.Errorf("bypassed requests must not be written")
+	}
+	resp, _ := ch.post(t, semReqA, nil)
+	wantCache(t, resp, "miss")
+	if !strings.Contains(ch.logs.String(), "embedding failed, bypassing") {
+		t.Error("embedding failure not logged")
+	}
 }

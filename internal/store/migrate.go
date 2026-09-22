@@ -45,12 +45,22 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	applied := 0
+	defer func() {
+		// A migration may have created types (pgvector) that connections
+		// opened before it never registered; Reset closes idle connections
+		// and retires busy ones on release, so the next acquire runs
+		// AfterConnect against the new schema.
+		if applied > 0 {
+			s.pool.Reset()
+		}
+	}()
 	for _, m := range files {
-		var applied bool
-		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, m.version).Scan(&applied); err != nil {
+		var done bool
+		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, m.version).Scan(&done); err != nil {
 			return fmt.Errorf("store: migrate: check %d: %w", m.version, err)
 		}
-		if applied {
+		if done {
 			continue
 		}
 		sqlText, err := migrationFS.ReadFile("migrations/" + m.name)
@@ -66,6 +76,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}); err != nil {
 			return fmt.Errorf("store: migrate: apply %s: %w", m.name, err)
 		}
+		applied++
 	}
 	return nil
 }

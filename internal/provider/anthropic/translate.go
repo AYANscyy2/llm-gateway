@@ -1,7 +1,6 @@
 package anthropic
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
@@ -14,17 +13,8 @@ import (
 // *provider.UnsupportedParamError, never silently dropped. The caller must
 // have already applied a max_tokens default; Anthropic requires it.
 func TranslateRequest(upstreamModel string, req *openai.ChatRequest) (*Request, error) {
-	if len(req.Unsupported) > 0 {
-		return nil, &provider.UnsupportedParamError{Param: req.Unsupported[0], Reason: "not supported by this gateway"}
-	}
-	if req.StreamOptions != nil && !req.Stream {
-		return nil, &provider.UnsupportedParamError{Param: "stream_options", Reason: "only allowed when stream is true"}
-	}
-	if req.N != nil && *req.N != 1 {
-		return nil, &provider.UnsupportedParamError{Param: "n", Reason: "only n=1 is supported"}
-	}
-	if len(req.Messages) == 0 {
-		return nil, &provider.UnsupportedParamError{Param: "messages", Reason: "must contain at least one message"}
+	if err := provider.ValidateRequest(req); err != nil {
+		return nil, err
 	}
 
 	out := &Request{
@@ -43,27 +33,20 @@ func TranslateRequest(upstreamModel string, req *openai.ChatRequest) (*Request, 
 	default:
 		return nil, &provider.UnsupportedParamError{Param: "max_tokens", Reason: "is required"}
 	}
-	if out.MaxTokens <= 0 {
-		return nil, &provider.UnsupportedParamError{Param: "max_tokens", Reason: "must be greater than 0"}
-	}
 	if req.User != "" {
 		out.Metadata = &Metadata{UserID: req.User}
 	}
 
 	// Anthropic takes system text out-of-band; OpenAI allows several system
-	// messages anywhere in the list. Hoist them all, in order.
+	// messages anywhere in the list. Hoist them all, in order. Roles were
+	// validated above, so anything not system is user or assistant.
 	var system []string
-	for i, m := range req.Messages {
-		switch m.Role {
-		case "system", "developer":
+	for _, m := range req.Messages {
+		if m.Role == "system" || m.Role == "developer" {
 			system = append(system, m.Content)
-		case "user", "assistant":
-			out.Messages = append(out.Messages, Message{Role: m.Role, Content: m.Content})
-		case "tool", "function":
-			return nil, &provider.UnsupportedParamError{Param: fmt.Sprintf("messages[%d].role", i), Reason: "tool calling is not supported"}
-		default:
-			return nil, &provider.UnsupportedParamError{Param: fmt.Sprintf("messages[%d].role", i), Reason: fmt.Sprintf("unknown role %q", m.Role)}
+			continue
 		}
+		out.Messages = append(out.Messages, Message{Role: m.Role, Content: m.Content})
 	}
 	out.System = strings.Join(system, "\n\n")
 	if len(out.Messages) == 0 {

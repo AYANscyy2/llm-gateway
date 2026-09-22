@@ -113,3 +113,55 @@ func IsRetryable(err error) bool {
 	}
 	return errors.Is(err, ErrUpstreamTimeout) || errors.Is(err, ErrUpstreamUnavailable)
 }
+
+// Embedding is one vector plus what the upstream charged for it.
+type Embedding struct {
+	Vector []float32
+	Tokens int
+}
+
+// Embedder turns text into a vector. Errors are classified exactly like
+// chat errors (UpstreamError, the transport sentinels), though the cache
+// never retries them: an embedding failure bypasses the cache.
+type Embedder interface {
+	Embed(ctx context.Context, model string, input string, dims int) (Embedding, error)
+}
+
+// ValidateRequest applies the rules every adapter enforces before
+// translating: unknown fields, n, stream_options, roles and token
+// ceilings. Adapters add their own on top. The cache runs it before a
+// lookup so a request that upstream would reject with 400 is never
+// answered from the cache instead (its tools or n=2 are not part of the
+// cache key, precisely because they are never accepted).
+func ValidateRequest(req *openai.ChatRequest) error {
+	if len(req.Unsupported) > 0 {
+		return &UnsupportedParamError{Param: req.Unsupported[0], Reason: "not supported by this gateway"}
+	}
+	if req.StreamOptions != nil && !req.Stream {
+		return &UnsupportedParamError{Param: "stream_options", Reason: "only allowed when stream is true"}
+	}
+	if req.N != nil && *req.N != 1 {
+		return &UnsupportedParamError{Param: "n", Reason: "only n=1 is supported"}
+	}
+	if len(req.Messages) == 0 {
+		return &UnsupportedParamError{Param: "messages", Reason: "must contain at least one message"}
+	}
+	for _, mt := range []struct {
+		name string
+		v    *int
+	}{{"max_tokens", req.MaxTokens}, {"max_completion_tokens", req.MaxCompletionTokens}} {
+		if mt.v != nil && *mt.v <= 0 {
+			return &UnsupportedParamError{Param: mt.name, Reason: "must be greater than 0"}
+		}
+	}
+	for i, m := range req.Messages {
+		switch m.Role {
+		case "system", "developer", "user", "assistant":
+		case "tool", "function":
+			return &UnsupportedParamError{Param: fmt.Sprintf("messages[%d].role", i), Reason: "tool calling is not supported"}
+		default:
+			return &UnsupportedParamError{Param: fmt.Sprintf("messages[%d].role", i), Reason: fmt.Sprintf("unknown role %q", m.Role)}
+		}
+	}
+	return nil
+}

@@ -32,7 +32,7 @@ func NewMetrics() *Metrics {
 	for _, k := range []string{MetricExactHits, MetricSemanticHits, MetricMisses, MetricEmbeddingErrors, MetricWriteDrops, MetricWriteErrors} {
 		m.Add(k, 0)
 	}
-	for _, r := range []string{ReasonDisabled, ReasonHeader, ReasonTemperature, ReasonOversized, ReasonStoreError} {
+	for _, r := range []string{ReasonDisabled, ReasonInvalid, ReasonHeader, ReasonTemperature, ReasonOversized, ReasonStoreError, ReasonEmbeddingError} {
 		bypass.Add(r, 0)
 	}
 	m.Set(MetricBypass, bypass)

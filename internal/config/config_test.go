@@ -303,6 +303,7 @@ func TestParseCache(t *testing.T) {
 	want := Cache{
 		LookupTimeout: 200 * time.Millisecond, WriteQueue: 1024, JanitorInterval: time.Minute,
 		Embedding: Embedding{Provider: "oai", Model: "text-embedding-3-small", Dims: 1536, Timeout: 2 * time.Second, MaxInputChars: 32_000, Pricing: Pricing{InputPerMillionUSD: 0.02}},
+		ANN:       ANN{EFSearch: 40, MaxScanTuples: 20_000},
 	}
 	if cfg.Cache != want {
 		t.Errorf("cache defaults:\n got %+v\nwant %+v", cfg.Cache, want)
@@ -336,6 +337,7 @@ func TestParseCache(t *testing.T) {
 		{"threshold range", strings.Replace(cachedYAML, "enabled: true", "enabled: true\n      threshold: 1.5", 1), "cache.threshold must be in (0, 1]"},
 		{"ttl", strings.Replace(cachedYAML, "enabled: true", "enabled: true\n      ttl: -1s", 1), "cache.ttl must be positive"},
 		{"lookup timeout", strings.Replace(cachedYAML, "cache:\n", "cache:\n  lookup_timeout: -1ms\n", 1), "cache.lookup_timeout must be positive"},
+		{"ann", strings.Replace(cachedYAML, "cache:\n", "cache:\n  ann: {ef_search: -1}\n", 1), "cache.ann.ef_search must be positive"},
 		{"unknown cache field", strings.Replace(cachedYAML, "cache:\n", "cache:\n  ttl: 1h\n", 1), "field ttl not found"},
 	}
 	for _, tc := range cases {
