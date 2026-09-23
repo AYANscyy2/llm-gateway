@@ -896,3 +896,133 @@ route that must not can set 0.98, without a global decision.
 
 **Out of scope (unchanged from #27).** Singleflight coalescing of
 concurrent identical misses; staleness under silent model updates.
+
+## 31. The load generator is our own stdlib binary, and it is open-loop (Phase 7a)
+
+**Context.** Phase 7 has to produce added latency, streaming TTFT and
+inter-chunk timings, cache-tier costs, failover cost, a saturation point
+and a hit rate that can be checked against the workload that produced it.
+
+**Decision.** `cmd/loadgen`, stdlib only. Load is **open loop**: the
+arrival schedule is fixed up front (`send[i] = t0 + i/rate`), every slot
+is issued regardless of how many requests are already in flight, and
+latency is measured from the **intended** send time. A closed-loop
+generator only sends after the previous response returns, so during a
+stall it issues nothing and the requests a real client population would
+have sent — the slow ones — never enter the sample. That is coordinated
+omission, and it makes the measured tail better than the real one.
+Closed loop is used only for the throughput sweep, where the question is
+"how many can it finish"; those rows are labelled as service times.
+
+Supporting choices: all samples are kept and sorted, so percentiles are
+exact (nearest rank, never interpolated, so every number printed is a
+value that occurred); the warmup is excluded by wall-clock window, not by
+request count; each scenario runs three times and reports the median of
+each percentile with the min–max spread; the scheduler sleeps to just
+before each slot and then spins for the last 250µs, because a plain timer
+overshoots by a few hundred microseconds on this machine and that
+overshoot lands in every sample; and a run whose scheduling lag p99
+exceeds 2ms, or which hit the in-flight cap, is marked **invalid** in its
+results file rather than quietly reported. The lag itself is published
+per scenario, so a reader can see how much of any figure was the
+generator.
+
+**Rejected.** vegeta (a dependency that would still need custom code to
+parse SSE for TTFT, to drive a Zipf/near-duplicate cache workload, and to
+join the gateway's own timings to the client sample) and k6 (a JavaScript
+runtime: an environment dependency in the one phase whose point is that
+the numbers reproduce from what is committed). Also rejected: blocking
+the scheduler when the in-flight cap is reached, which would slow the
+schedule and reintroduce coordinated omission through the back door.
+
+**Consequences.** `results/*.json` is the only source for README numbers;
+`loadgen render` generates the tables and nothing is typed by hand. The
+committed `openloop_test.go` contains the regression test for the whole
+argument: the same stalling handler measured both ways, where the
+closed-loop p99 looks healthy and the open-loop p99 does not.
+
+## 32. Added latency is measured twice: externally and, as the headline, internally (Phase 7a)
+
+**Context.** "Gateway p99 minus direct-to-mock p99" is the obvious
+measurement and is the one usually published. It is also a difference of
+percentiles computed over two different sets of requests, which is not the
+percentile of per-request differences; the two can disagree, and at p99 they
+usually do.
+
+**Decision.** Keep the external comparison (same mock settings, same
+request, same pinning, both arms through the published port so the NAT hop
+cancels) and label it as a difference of percentiles. Add a paired internal
+measurement: the gateway records, per request, `overhead = handler wall time
+− time blocked upstream − retry backoff`, at microsecond resolution, and
+emits it as one log line (`msg:"bench"`) when `LLMGW_BENCH_METRICS=1`.
+`loadgen analyze` merges those lines into the result file, filtered to each
+repetition's measurement window.
+
+What counts as what: chat attempts (already timed by the attempt loop) and
+the semantic tier's embedding call are **upstream**; Postgres — auth lookup,
+cache lookup, and the synchronous usage write — is **gateway overhead**,
+because it is our own infrastructure and the client waits for it (net/http
+holds a buffered non-streaming body until the handler returns). The usage
+write is reported separately inside overhead so its share is visible. Retry
+backoff is **neither**: the gateway is deliberately asleep, and folding a
+200ms sleep into "overhead" would make the retry policy look like a defect.
+On the stream path the same subtraction is done around each `Stream.Next`,
+so overhead there is the gateway's work plus the client writes.
+
+**Rejected.** An expvar histogram with fixed buckets: cheaper to read, but
+it fixes bucket boundaries before the scale is known, and estimating p99
+from buckets in the phase that refuses to estimate anything else is
+incoherent. A `//go:build bench` tag: the benchmarked binary would not be
+the shipped binary. A response header carrying the overhead: it would have
+to be written before the body, so it could not include the response write or
+the usage write.
+
+**Consequences.** Two extra `time.Since` calls and one log line per request,
+behind one boolean that is off by default. pprof and expvar move to an
+optional admin listener (`LLMGW_ADMIN_ADDR`, loopback in compose) registered
+on an explicit mux; `net/http/pprof`'s import still writes to
+`http.DefaultServeMux`, which this process never serves, and a test asserts
+the public listener 404s on `/debug/pprof/`.
+
+## 33. The bench stack pins CPUs, and the mock grew persistent per-model defaults (Phase 7a)
+
+**Context.** The generator runs on the same machine as the thing it
+measures, on a hybrid CPU (P-cores with SMT siblings, E-cores without).
+Unpinned, a generator goroutine and a gateway goroutine contend for a core
+and the "added latency" includes the generator's scheduling; pinned by CPU
+number, a service can land on P-cores in one run and E-cores in the next,
+an effect larger than anything being measured.
+
+**Decision.** `docker-compose.bench.yml` pins `cpuset` per service and
+`scripts/bench.sh` fills those from the machine's real topology, allocating
+**whole physical cores** (all siblings together): two to the gateway, two to
+the mock, one to Postgres, the rest to the generator via `taskset`. The
+assignment and `GOMAXPROCS` are recorded in every results file, and the
+script fails rather than guessing if the topology is smaller than that. The
+usage writer and the cache janitor keep running: they are part of what a
+real deployment pays.
+
+The mock gained `POST /mock/defaults`: control headers that persist for
+every call naming a model, overridden (not merged) by a pending script step.
+Scripts are a finite consumed list, which suits a test asserting a sequence;
+a benchmark needs "every call for this model takes 25ms" to hold for
+minutes, and since the gateway correctly never forwards a client's headers
+upstream, there was no other way for a load generator to set upstream
+behaviour.
+
+**Rejected.** Running the generator in a container on the compose network:
+it would take its cores from the same pool and the two arms would no longer
+share an identical network path. A separate "breaker open" load scenario:
+the shipped `failure_threshold` would open the breaker seconds into the
+failover scenario and silently turn it into a different measurement, so
+`config.bench.yaml` disables the breaker (and says so) while the skip path
+is measured by `BenchmarkAllow` instead.
+
+**Consequences.** `config.bench.yaml` is a committed bench-only topology
+with a test that keeps it parseable. benchstat is not used: its only
+invocation that does not enter `go.mod` (`go run ...@latest`) needs the
+network at benchmark time, so `bench.sh` computes the median of ten
+iterations from the committed raw output instead. Mock latencies (25ms
+chat, 25ms TTFT / 5ms per chunk, 20ms embeddings) are far faster than a real
+provider on purpose, to make gateway overhead a measurable fraction; the
+README has to restate the overhead against realistic provider latency.

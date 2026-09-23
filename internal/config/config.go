@@ -191,6 +191,13 @@ type Server struct {
 	WriteTimeout time.Duration
 	DatabaseURL  string
 	DBMaxConns   int32
+	// AdminAddr, when non-empty, is a second listener carrying pprof and
+	// expvar. It is never the public address: profiles and process
+	// internals are not something a client may ask for.
+	AdminAddr string
+	// BenchMetrics adds one per-request log line with microsecond timings
+	// (total, upstream, overhead) for the Phase 7 harness. Off by default.
+	BenchMetrics bool
 }
 
 // Config is the fully validated configuration.
@@ -559,6 +566,16 @@ func serverFromEnv(lookupEnv func(string) (string, bool)) (Server, error) {
 			return s, fmt.Errorf("LLMGW_DB_MAX_CONNS %q must be a positive integer", v)
 		}
 		s.DBMaxConns = int32(n)
+	}
+	if v, ok := lookupEnv("LLMGW_ADMIN_ADDR"); ok && v != "" {
+		s.AdminAddr = v
+	}
+	if v, ok := lookupEnv("LLMGW_BENCH_METRICS"); ok && v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return s, fmt.Errorf("LLMGW_BENCH_METRICS %q must be a boolean", v)
+		}
+		s.BenchMetrics = b
 	}
 	for _, d := range []struct {
 		env string

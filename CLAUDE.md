@@ -187,3 +187,16 @@ pre-migration DB; `Migrate` resets the pool. Shared
 `invalid_request`). Mock `/v1/embeddings` with `@group=`/`@dist=`
 geometry. `scripts/eval-threshold` (manual, needs a key); default
 threshold 0.95 is provisional. Details: DECISIONS #28–#30.
+
+### Phase 7a-i (approved 2026-09-23)
+`cmd/loadgen` (stdlib): open-loop generator, latency from the intended
+send time, sleep-then-spin scheduling, exact percentiles, 3 reps with
+spread, runs marked invalid (lag p99 > 2ms, in-flight overflow) rather
+than dropped. Added latency measured twice: external difference of
+percentiles, plus the paired `overhead_us` the gateway logs under
+`LLMGW_BENCH_METRICS` (handler time − upstream − retry backoff; embedding
+counts as upstream, Postgres as overhead). pprof/expvar on
+`LLMGW_ADMIN_ADDR`, loopback only. Mock gains persistent per-model
+defaults; `config.bench.yaml` + `docker-compose.bench.yml` pin whole
+physical cores; `scripts/bench.sh` → `results/*.json` → `RESULTS.md`.
+benchstat skipped. Details: DECISIONS #31–#33.

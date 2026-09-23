@@ -95,6 +95,8 @@ type Gateway struct {
 	writeTimeout  time.Duration
 	defaultLimits ratelimit.Limits
 	policy        retry.Policy
+	// bench turns on the per-request timing log line (see bench.go).
+	bench bool
 	// embedding is the semantic tier's model and price, for the usage row.
 	embedding struct {
 		model string
@@ -146,7 +148,7 @@ func New(cfg *config.Config, providers map[string]provider.Provider, deps Deps, 
 		routes[name] = r
 	}
 	g := &Gateway{
-		routes: routes, deps: deps, logger: logger, writeTimeout: cfg.Server.WriteTimeout,
+		routes: routes, deps: deps, logger: logger, writeTimeout: cfg.Server.WriteTimeout, bench: cfg.Server.BenchMetrics,
 		defaultLimits: ratelimit.Limits{RPM: cfg.Defaults.RPM, TPM: cfg.Defaults.TPM},
 		policy: retry.Policy{
 			MaxAttempts: cfg.Retry.MaxAttempts, BaseDelay: cfg.Retry.BaseDelay,
@@ -209,7 +211,7 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		d := route.DefaultMaxTokens
 		req.MaxTokens = &d
 	}
-	ev := g.newEvent(ctx, route.Targets[0], req)
+	ev := g.newEvent(ctx, route.Targets[0], req, start)
 	// Rate limiting sits here, after auth and before any upstream call. It
 	// needs the decoded body (prompt size, effective max_tokens), which is
 	// why it is not a middleware. The reservation is taken once, before
@@ -226,6 +228,10 @@ func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// The embedding call is billed to the key whatever the outcome.
 	ev.EmbeddingTokens = lookup.Embedding.Tokens
 	ev.EmbeddingCostNanoUSD = g.embedding.price.Cost(lookup.Embedding.Tokens, 0)
+	// The embedding call is a provider round trip, so it counts as upstream
+	// time, not as gateway overhead (see bench.go).
+	ev.embed = lookup.EmbedLatency
+	ev.upstream += lookup.EmbedLatency
 	w.Header().Set(cache.BypassHeader, string(lookup.Tier))
 	if lookup.Hit() {
 		g.serveCacheHit(ctx, w, route, req, lookup, ev, start, res)
@@ -352,6 +358,7 @@ func (g *Gateway) serveCacheHit(ctx context.Context, w http.ResponseWriter, rout
 	}
 	ms := int(time.Since(start).Milliseconds())
 	ev.TTFTMS = &ms
+	ev.ttft = time.Since(start)
 }
 
 // setAttemptHeaders exposes which upstream served the request and how
@@ -457,17 +464,29 @@ func retryAfterSeconds(d time.Duration) int {
 }
 
 // event wraps usage.Event so the handler can stamp the attempt loop's
-// result on it in one place.
-type event struct{ usage.Event }
+// result on it in one place. The unexported fields are timings at
+// nanosecond resolution: the usage row stores milliseconds, which is far
+// too coarse to measure the gateway's own overhead.
+type event struct {
+	usage.Event
+	started  time.Time
+	upstream time.Duration
+	backoff  time.Duration
+	embed    time.Duration
+	ttft     time.Duration
+}
 
-// served records which target ended the loop and the full attempt log.
+// served records which target ended the loop, the full attempt log, and
+// the time the loop spent waiting on upstream.
 func (e *event) served(out attemptResult) {
 	e.Provider, e.UpstreamModel, e.Attempts = out.target.ProviderName, out.target.UpstreamModel, out.attempts
+	e.upstream += out.upstream
+	e.backoff += out.backoff
 }
 
 // newEvent seeds the usage row with what's known before calling upstream.
-func (g *Gateway) newEvent(ctx context.Context, t Target, req *openai.ChatRequest) event {
-	ev := event{}
+func (g *Gateway) newEvent(ctx context.Context, t Target, req *openai.ChatRequest, start time.Time) event {
+	ev := event{started: start}
 	ev.Event = usage.Event{
 		RequestID:     middleware.RequestIDFrom(ctx),
 		Model:         req.Model,
@@ -512,9 +531,11 @@ func (g *Gateway) record(ctx context.Context, ev event, res *ratelimit.Reservati
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	wrote := time.Now()
 	if err := g.deps.Usage.RecordUsage(rctx, ev.Event); err != nil {
 		g.logger.ErrorContext(ctx, "record usage", slog.String("err", err.Error()))
 	}
+	g.benchLog(ctx, ev, time.Since(wrote))
 }
 
 // writeProviderError is the single place provider failures become client

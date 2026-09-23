@@ -25,6 +25,17 @@ type attemptResult struct {
 	target   Target
 	attempts []usage.Attempt
 	err      error
+	// upstream is the wall time spent inside try across every attempt,
+	// at nanosecond resolution (the usage row keeps milliseconds). It is
+	// what the bench instrumentation subtracts from the handler's total
+	// to get the gateway's own overhead; backoff sleeps are deliberately
+	// excluded, since waiting is not work.
+	upstream time.Duration
+	// backoff is the time spent asleep between retries. It is neither
+	// upstream time nor gateway work: the gateway is deliberately waiting,
+	// and folding it into "overhead" would make the retry policy look like
+	// a performance problem.
+	backoff time.Duration
 }
 
 // attempt walks the route's chain. On each target it calls try up to
@@ -58,7 +69,9 @@ targets:
 		for n := 1; ; n++ {
 			started := time.Now()
 			err := try(ctx, t, attemptRequest(t, req))
-			res.attempts = append(res.attempts, newAttempt(t, err, time.Since(started)))
+			elapsed := time.Since(started)
+			res.upstream += elapsed
+			res.attempts = append(res.attempts, newAttempt(t, err, elapsed))
 			report(t.breaker, err)
 			if err == nil {
 				res.err = nil
@@ -84,10 +97,15 @@ targets:
 				continue targets
 			}
 			g.logAttempt(ctx, t, n, err, class, "retrying in "+delay.Round(time.Millisecond).String())
-			if err := g.deps.Sleeper.Sleep(ctx, delay); err != nil {
+			// serr, not err: err still describes the failed attempt and is
+			// logged below if the breaker opens during the sleep.
+			slept := time.Now()
+			serr := g.deps.Sleeper.Sleep(ctx, delay)
+			res.backoff += time.Since(slept)
+			if serr != nil {
 				// Client gone (or draining) mid-backoff: stop now, no
 				// further upstream calls.
-				res.err = err
+				res.err = serr
 				return res
 			}
 			// The next try on this target needs the breaker's consent too:

@@ -1,3 +1,10 @@
 /bin/
 *.test
 *.out
+
+# Benchmark run artifacts. The results JSON, RESULTS.md, cpu-top.txt and
+# micro*.txt are committed; these are not.
+/results/logs/
+/results/.keys
+/results/loadgen.bin
+/results/*.pprof

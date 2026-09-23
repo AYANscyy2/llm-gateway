@@ -128,3 +128,77 @@ func TestDrop(t *testing.T) {
 		t.Errorf("bad drop mode: %d", rec.Code)
 	}
 }
+
+// TestDefaultsApplyToEveryCall covers what a benchmark needs: a setting
+// that holds for every call to a model, is overridden (not merged) by a
+// pending script step, and can be cleared.
+func TestDefaultsApplyToEveryCall(t *testing.T) {
+	m := New(Options{})
+	h := m.Handler()
+	m.SetDefaults("m", map[string]string{HeaderStatus: "503", HeaderRetryAfter: "7"})
+	for i := range 3 {
+		rec := postOpenAI(t, h, oaiBody, nil)
+		if rec.Code != 503 || rec.Header().Get("Retry-After") != "7" {
+			t.Fatalf("call %d: status %d retry-after %q, want 503 \"7\"", i+1, rec.Code, rec.Header().Get("Retry-After"))
+		}
+	}
+	// A scripted step replaces the defaults for the calls it covers.
+	m.Script("m", map[string]string{HeaderStatus: "429"})
+	if rec := postOpenAI(t, h, oaiBody, nil); rec.Code != 429 || rec.Header().Get("Retry-After") != "" {
+		t.Fatalf("scripted step should win outright: %d %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	// ... and the defaults are back once the script is exhausted.
+	if rec := postOpenAI(t, h, oaiBody, nil); rec.Code != 503 {
+		t.Fatalf("defaults should resume after the script: %d", rec.Code)
+	}
+	// Defaults are per model.
+	if rec := postOpenAI(t, h, strings.Replace(oaiBody, `"model":"m"`, `"model":"z"`, 1), nil); rec.Code != 200 {
+		t.Fatalf("another model should be unaffected: %d", rec.Code)
+	}
+	m.SetDefaults("m", nil)
+	if rec := postOpenAI(t, h, oaiBody, nil); rec.Code != 200 {
+		t.Fatalf("cleared defaults still applied: %d", rec.Code)
+	}
+}
+
+func TestDefaultsAdminEndpoint(t *testing.T) {
+	testutil.NoLeaks(t)
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+	post := func(body string) int {
+		resp, err := http.Post(srv.URL+"/mock/defaults", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := post(`{"model":"m","headers":{"X-Mock-Latency":"1ms","X-Mock-Output-Tokens":"3"}}`); got != http.StatusNoContent {
+		t.Fatalf("defaults: %d", got)
+	}
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(oaiBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer k")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Usage struct {
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Usage.CompletionTokens != 3 {
+		t.Errorf("completion_tokens = %d, want 3 (defaults not applied)", out.Usage.CompletionTokens)
+	}
+	if got := post(`{"headers":{}}`); got != http.StatusBadRequest {
+		t.Errorf("defaults without a model: %d, want 400", got)
+	}
+}

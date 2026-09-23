@@ -80,6 +80,11 @@ type Result struct {
 	Entry      *Entry
 	Similarity float64
 	Embedding  provider.Embedding
+	// EmbedLatency is how long the embedding call took, zero when none was
+	// made. The gateway counts it as upstream time: it is a network call to
+	// a provider, not work the gateway did, and attributing it to gateway
+	// overhead would make the semantic tier look like a gateway cost.
+	EmbedLatency time.Duration
 }
 
 // Hit reports whether the request can be served from Result.Entry.
@@ -214,7 +219,12 @@ func (c *Cache) Lookup(ctx context.Context, keyID int64, req *openai.ChatRequest
 	// is a paid network hop on the request path, and an embedding
 	// provider that is slow must not make the gateway slow.
 	ectx, ecancel := context.WithTimeout(ctx, c.opts.EmbeddingTimeout)
+	// time.Now, not the injected clock: this is a wall-clock measurement of
+	// a network call, and the injected clock exists so expiry follows a
+	// test's fake time, which would make a "duration" meaningless.
+	embStart := time.Now()
 	emb, err := c.opts.Embedder.Embed(ectx, c.opts.EmbeddingModel, EmbeddingInput(req), c.opts.Dims)
+	embLatency := time.Since(embStart)
 	ecancel()
 	if err == nil && len(emb.Vector) != c.opts.Dims {
 		err = fmt.Errorf("embedding has %d dimensions, want %d", len(emb.Vector), c.opts.Dims)
@@ -222,7 +232,7 @@ func (c *Cache) Lookup(ctx context.Context, keyID int64, req *openai.ChatRequest
 	if err != nil {
 		c.metrics.add(MetricEmbeddingErrors)
 		r := c.bypass(ctx, ReasonEmbeddingError, key, "embedding failed, bypassing", err)
-		r.Embedding.Tokens = emb.Tokens
+		r.Embedding.Tokens, r.EmbedLatency = emb.Tokens, embLatency
 		return r
 	}
 	sctx, scancel := context.WithTimeout(ctx, c.opts.LookupTimeout)
@@ -233,16 +243,16 @@ func (c *Cache) Lookup(ctx context.Context, keyID int64, req *openai.ChatRequest
 	})
 	if err != nil {
 		r := c.bypass(ctx, ReasonStoreError, key, "cache semantic lookup failed, bypassing", err)
-		r.Embedding = emb
+		r.Embedding, r.EmbedLatency = emb, embLatency
 		return r
 	}
 	if cand != nil && sim >= policy.Threshold {
 		c.metrics.add(MetricSemanticHits)
 		c.enqueue(ctx, job{hitID: cand.ID})
-		return Result{Tier: SemanticHit, Key: key, Entry: cand, Similarity: sim, Embedding: emb}
+		return Result{Tier: SemanticHit, Key: key, Entry: cand, Similarity: sim, Embedding: emb, EmbedLatency: embLatency}
 	}
 	c.metrics.add(MetricMisses)
-	return Result{Tier: Miss, Key: key, Embedding: emb}
+	return Result{Tier: Miss, Key: key, Embedding: emb, EmbedLatency: embLatency}
 }
 
 func (c *Cache) bypass(ctx context.Context, reason string, key Key, msg string, err error) Result {

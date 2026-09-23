@@ -118,6 +118,12 @@ func serve() error {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Addr, err)
 	}
 
+	stopAdmin, err := startAdmin(cfg.Server.AdminAddr, logger)
+	if err != nil {
+		return err
+	}
+	defer stopAdmin()
+
 	// signal.NotifyContext cancels ctx on SIGINT/SIGTERM; a second signal
 	// during drain is not special-cased, the drain timeout bounds it.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

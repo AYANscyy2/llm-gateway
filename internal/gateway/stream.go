@@ -81,7 +81,9 @@ func (g *Gateway) streamCompletion(ctx context.Context, w http.ResponseWriter, r
 	}
 
 	for {
+		pull := time.Now()
 		chunk, err := st.Next()
+		acct.upstream += time.Since(pull)
 		if errors.Is(err, io.EOF) {
 			if err := sw.Done(); err != nil {
 				g.logger.WarnContext(ctx, "stream: write [DONE]", slog.String("err", err.Error()))
@@ -160,8 +162,12 @@ func (g *Gateway) sendChunk(ctx context.Context, sw *sse.Writer, chunk *openai.C
 // doesn't cover: when the first chunk went out, how much text was emitted
 // (for the estimate fallback), and how the stream ended.
 type streamAccounting struct {
-	ttft         time.Duration
-	emitted      int // bytes of content delivered to the client
+	ttft    time.Duration
+	emitted int // bytes of content delivered to the client
+	// upstream is the time the pull loop spent blocked in Stream.Next,
+	// i.e. waiting for the provider. The rest of the loop's wall time is
+	// the gateway's own work plus the client write; see bench.go.
+	upstream     time.Duration
 	finishReason string
 	status       usage.Status
 	err          error
@@ -217,6 +223,10 @@ func (g *Gateway) recordStream(ctx context.Context, ev event, st provider.Stream
 	ev.FinishReason = acct.finishReason
 	ev.CostNanoUSD = t.Price.Cost(ev.PromptTokens, ev.CompletionTokens)
 	ev.LatencyMS = int(time.Since(start).Milliseconds())
+	// The attempt loop already accounted for opening the stream and
+	// pulling to the first content chunk; this adds the rest of the pulls.
+	ev.upstream += acct.upstream
+	ev.ttft = acct.ttft
 	if acct.ttft > 0 {
 		ms := int(acct.ttft.Milliseconds())
 		ev.TTFTMS = &ms

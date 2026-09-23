@@ -1,0 +1,37 @@
+# Benchmark overlay (Phase 7). Used as:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.bench.yml up -d
+#
+# scripts/bench.sh fills the *_CPUS variables from the machine's real
+# topology and exports them; running this overlay by hand without them
+# leaves the services unpinned, which makes the numbers incomparable.
+#
+# Why pin at all: the load generator runs on the same machine as the thing
+# it measures. Without pinning, a generator goroutine and a gateway
+# goroutine compete for the same core and the "added latency" includes the
+# generator's own scheduling. The usage writer and the cache janitor stay
+# running: they are part of what a real deployment pays for.
+services:
+  postgres:
+    cpuset: "${POSTGRES_CPUS:-}"
+
+  mockprovider:
+    cpuset: "${MOCK_CPUS:-}"
+    environment:
+      GOMAXPROCS: "${MOCK_GOMAXPROCS:-2}"
+
+  gateway:
+    cpuset: "${GATEWAY_CPUS:-}"
+    environment:
+      GOMAXPROCS: "${GATEWAY_GOMAXPROCS:-4}"
+      LLMGW_CONFIG: /etc/llmgw/config.bench.yaml
+      # Per-request timing line (total / upstream / overhead / usage write)
+      # that `loadgen analyze` reads. Off in the shipped config.
+      LLMGW_BENCH_METRICS: "1"
+      # pprof and expvar, bound to loopback on the host below.
+      LLMGW_ADMIN_ADDR: ":6060"
+    volumes:
+      - ./config.yaml:/etc/llmgw/config.yaml:ro
+      - ./config.bench.yaml:/etc/llmgw/config.bench.yaml:ro
+    ports:
+      - "127.0.0.1:6060:6060"

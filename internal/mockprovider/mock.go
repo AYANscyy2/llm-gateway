@@ -55,11 +55,34 @@ type Mock struct {
 	mu      sync.Mutex
 	scripts map[string][]map[string]string
 	calls   map[string]int
+	// defaults are control headers applied to every call for a model that
+	// has no script step pending. Scripts are finite and consumed one per
+	// call, which suits a test asserting a sequence; a benchmark needs
+	// "every call for this model takes 25ms" to hold for minutes, and the
+	// gateway never forwards a client's headers upstream, so there is no
+	// other way for a load generator to set it.
+	defaults map[string]map[string]string
 }
 
 // New builds a mock with the given options.
 func New(opts Options) *Mock {
-	return &Mock{opts: opts, scripts: map[string][]map[string]string{}, calls: map[string]int{}}
+	return &Mock{opts: opts, scripts: map[string][]map[string]string{}, calls: map[string]int{}, defaults: map[string]map[string]string{}}
+}
+
+// SetDefaults installs control headers for every future call naming model.
+// An empty (or nil) map clears them. It replaces any previous defaults.
+func (m *Mock) SetDefaults(model string, hdrs map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(hdrs) == 0 {
+		delete(m.defaults, model)
+		return
+	}
+	cp := make(map[string]string, len(hdrs))
+	for k, v := range hdrs {
+		cp[k] = v
+	}
+	m.defaults[model] = cp
 }
 
 // Script queues control-header sets for the next len(steps) requests
@@ -78,14 +101,20 @@ func (m *Mock) Calls(model string) int {
 	return m.calls[model]
 }
 
-// step counts the call and, if a script is pending for model, applies its
-// next step's headers to r. Must run before parseControls.
+// step counts the call and applies control headers to r: the next script
+// step if one is pending, otherwise the model's defaults. A script step
+// wins outright rather than merging, so a test that scripts a 503 gets a
+// 503 and not a 503 blended with a benchmark's latency. Must run before
+// parseControls.
 func (m *Mock) step(r *http.Request, model string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls[model]++
 	steps := m.scripts[model]
 	if len(steps) == 0 {
+		for k, v := range m.defaults[model] {
+			r.Header.Set(k, v)
+		}
 		return
 	}
 	for k, v := range steps[0] {
@@ -107,6 +136,22 @@ func (m *Mock) adminScripts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.Script(sr.Model, sr.Steps...)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// defaultsRequest is the body of POST /mock/defaults.
+type defaultsRequest struct {
+	Model   string            `json:"model"`
+	Headers map[string]string `json:"headers"`
+}
+
+func (m *Mock) adminDefaults(w http.ResponseWriter, r *http.Request) {
+	var dr defaultsRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&dr); err != nil || dr.Model == "" {
+		http.Error(w, "want {\"model\": ..., \"headers\": {header: value}}", http.StatusBadRequest)
+		return
+	}
+	m.SetDefaults(dr.Model, dr.Headers)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -143,6 +188,7 @@ func (m *Mock) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/chat/completions", m.openaiChatCompletions)
 	mux.HandleFunc("POST /v1/embeddings", m.openaiEmbeddings)
 	mux.HandleFunc("POST /mock/scripts", m.adminScripts)
+	mux.HandleFunc("POST /mock/defaults", m.adminDefaults)
 	mux.HandleFunc("GET /mock/calls", m.adminCalls)
 	return mux
 }

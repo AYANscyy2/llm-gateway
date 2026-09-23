@@ -1,0 +1,95 @@
+# Benchmark topology (Phase 7). Not the shipped config: it exists to make
+# each measured path reachable in isolation, and it says so wherever it
+# deviates from config.yaml.
+#
+# Mock behaviour (latency, TTFT, forced status) is not here: it is installed
+# per upstream model at run time via POST /mock/defaults, because the gateway
+# never forwards a client's headers upstream.
+defaults:
+  max_tokens: 1024
+  # High enough that the limiter admits every request at the rates swept
+  # below, so its cost is measured but its rejections never are. A request
+  # reserves ~192 tokens (512-char prompt + max_tokens 64); 400 req/s is
+  # ~4.6M tokens/minute.
+  rpm: 1000000
+  tpm: 50000000
+
+retry:
+  # The shipped policy, unchanged: the failover scenario is meant to measure
+  # what a real deployment would pay, including the backoff sleep.
+  max_attempts: 2
+  base_delay: 200ms
+  max_delay: 2s
+  retry_after_cap: 5s
+
+breaker:
+  # BENCH ONLY. The failover scenario points a target at a mock that returns
+  # 503 for the whole run; with the shipped threshold of 5 the breaker would
+  # open after the first few requests and the scenario would silently become
+  # "cost of skipping an open target" instead of "cost of retry + failover".
+  # The skip path is measured by a microbenchmark (internal/breaker) instead.
+  failure_threshold: 1000000
+  cooldown: 30s
+
+cache:
+  lookup_timeout: 200ms
+  write_queue: 1024
+  janitor_interval: 1m
+  embedding:
+    provider: openai-mock
+    model: text-embedding-3-small
+    dims: 1536
+    timeout: 2s
+    max_input_chars: 32000
+    pricing: {input_per_million_usd: 0.02}
+  ann:
+    ef_search: 40
+    max_scan_tuples: 20000
+
+providers:
+  - name: openai-mock
+    type: openai
+    base_url: http://mockprovider:9090
+    api_key_env: OPENAI_API_KEY
+    request_timeout: 60s
+  - name: anthropic-mock
+    type: anthropic
+    base_url: http://mockprovider:9090
+    api_key_env: ANTHROPIC_API_KEY
+    request_timeout: 60s
+
+models:
+  # Baseline: no cache, one target, so the numbers are the gateway's own
+  # request path and nothing else.
+  - name: bench-nocache
+    targets:
+      - provider: openai-mock
+        upstream_model: bench-model
+        pricing: {input_per_million_usd: 0.15, output_per_million_usd: 0.60}
+
+  # Same target with both cache tiers on, for the miss / exact-hit /
+  # semantic-hit scenarios.
+  - name: bench-cache
+    cache:
+      enabled: true
+      ttl: 1h
+      threshold: 0.95
+      allow_nonzero_temperature: false
+    targets:
+      - provider: openai-mock
+        upstream_model: bench-model
+        pricing: {input_per_million_usd: 0.15, output_per_million_usd: 0.60}
+
+  # Primary is a model the mock is told to 503 for the whole run; the
+  # fallback is the healthy model on the other adapter. Different upstream
+  # names, so the fallback must declare cross_model (DECISIONS #19) and the
+  # response reports bench-model.
+  - name: bench-failover
+    targets:
+      - provider: openai-mock
+        upstream_model: bench-down
+        pricing: {input_per_million_usd: 0.15, output_per_million_usd: 0.60}
+      - provider: anthropic-mock
+        upstream_model: bench-model
+        cross_model: true
+        pricing: {input_per_million_usd: 1.00, output_per_million_usd: 5.00}
