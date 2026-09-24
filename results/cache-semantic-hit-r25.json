@@ -1,0 +1,311 @@
+{
+  "scenario": "cache-semantic-hit",
+  "description": "Every request is a paraphrase: embedding call plus an HNSW lookup",
+  "started_at": "2026-09-24T12:39:32.364376134+05:30",
+  "env": {
+    "git_sha": "ba8ec183b5f4e24ff09404e23bd9d780052b861d",
+    "git_dirty": true,
+    "go_version": "go1.26.4-X:nodwarf5",
+    "os": "linux",
+    "arch": "amd64",
+    "kernel": "7.0.12-arch1-1",
+    "cpu_model": "Intel(R) Core(TM) 5 210H",
+    "cpus": 12,
+    "gomaxprocs": 3,
+    "loadgen_cpus": "9-11",
+    "cpu_governor": "powersave"
+  },
+  "params": {
+    "target": "gateway",
+    "url": "http://localhost:8080",
+    "model": "bench-cache",
+    "mode": "open",
+    "rate_rps": 25,
+    "stream": false,
+    "max_tokens": 64,
+    "prompt_chars": 512,
+    "keys": 1,
+    "warmup": "10s",
+    "duration": "1m0s",
+    "repetitions": 3,
+    "workload": "near-dup: every prompt is distinct text at cosine 0.97 from the primed entry",
+    "mock_defaults": {
+      "bench-model X-Mock-Latency": "25ms",
+      "bench-model X-Mock-Output-Tokens": "64",
+      "text-embedding-3-small X-Mock-Latency": "20ms"
+    },
+    "max_inflight": 5000
+  },
+  "runs": [
+    {
+      "index": 1,
+      "measure_start": "2026-09-24T12:39:42.683546488+05:30",
+      "measure_end": "2026-09-24T12:40:42.683546488+05:30",
+      "requests": 1500,
+      "errors": 0,
+      "inflight_overflow": 0,
+      "throughput_rps": 25,
+      "statuses": {
+        "200": 1500
+      },
+      "cache_results": {
+        "semantic-hit": 1500
+      },
+      "providers": {
+        "cache": 1500
+      },
+      "attempts": {
+        "0": 1500
+      },
+      "cache_hit_rate": 1,
+      "cache_hit_rate_expected": 1,
+      "latency": {
+        "count": 1500,
+        "min_us": 23755,
+        "p50_us": 31017,
+        "p90_us": 32442,
+        "p95_us": 32768,
+        "p99_us": 33629,
+        "max_us": 36655,
+        "mean_us": 30562.006
+      },
+      "scheduling_lag": {
+        "count": 1500,
+        "min_us": 56,
+        "p50_us": 163,
+        "p90_us": 198,
+        "p95_us": 210,
+        "p99_us": 238,
+        "max_us": 1584,
+        "mean_us": 158.96733333333333
+      },
+      "valid": true
+    },
+    {
+      "index": 2,
+      "measure_start": "2026-09-24T12:40:52.911615907+05:30",
+      "measure_end": "2026-09-24T12:41:52.911615907+05:30",
+      "requests": 1500,
+      "errors": 0,
+      "inflight_overflow": 0,
+      "throughput_rps": 25,
+      "statuses": {
+        "200": 1500
+      },
+      "cache_results": {
+        "semantic-hit": 1500
+      },
+      "providers": {
+        "cache": 1500
+      },
+      "attempts": {
+        "0": 1500
+      },
+      "cache_hit_rate": 1,
+      "cache_hit_rate_expected": 1,
+      "latency": {
+        "count": 1500,
+        "min_us": 23296,
+        "p50_us": 31250,
+        "p90_us": 32549,
+        "p95_us": 32858,
+        "p99_us": 33473,
+        "max_us": 36734,
+        "mean_us": 30698.946
+      },
+      "scheduling_lag": {
+        "count": 1500,
+        "min_us": 57,
+        "p50_us": 165,
+        "p90_us": 198,
+        "p95_us": 209,
+        "p99_us": 229,
+        "max_us": 1026,
+        "mean_us": 159.51466666666667
+      },
+      "valid": true
+    },
+    {
+      "index": 3,
+      "measure_start": "2026-09-24T12:42:03.168432588+05:30",
+      "measure_end": "2026-09-24T12:43:03.168432588+05:30",
+      "requests": 1500,
+      "errors": 0,
+      "inflight_overflow": 0,
+      "throughput_rps": 25,
+      "statuses": {
+        "200": 1500
+      },
+      "cache_results": {
+        "semantic-hit": 1500
+      },
+      "providers": {
+        "cache": 1500
+      },
+      "attempts": {
+        "0": 1500
+      },
+      "cache_hit_rate": 1,
+      "cache_hit_rate_expected": 1,
+      "latency": {
+        "count": 1500,
+        "min_us": 23160,
+        "p50_us": 31209,
+        "p90_us": 32675,
+        "p95_us": 32975,
+        "p99_us": 33500,
+        "max_us": 41652,
+        "mean_us": 30609.338
+      },
+      "scheduling_lag": {
+        "count": 1500,
+        "min_us": 54,
+        "p50_us": 169,
+        "p90_us": 202,
+        "p95_us": 212,
+        "p99_us": 240,
+        "max_us": 353,
+        "mean_us": 162.008
+      },
+      "valid": true
+    }
+  ],
+  "latency": {
+    "median": {
+      "count": 1500,
+      "min_us": 23296,
+      "p50_us": 31209,
+      "p90_us": 32549,
+      "p95_us": 32858,
+      "p99_us": 33500,
+      "max_us": 36734,
+      "mean_us": 30609.338
+    },
+    "min": {
+      "count": 1500,
+      "min_us": 23160,
+      "p50_us": 31017,
+      "p90_us": 32442,
+      "p95_us": 32768,
+      "p99_us": 33473,
+      "max_us": 36655,
+      "mean_us": 30562.006
+    },
+    "max": {
+      "count": 1500,
+      "min_us": 23755,
+      "p50_us": 31250,
+      "p90_us": 32675,
+      "p95_us": 32975,
+      "p99_us": 33629,
+      "max_us": 41652,
+      "mean_us": 30698.946
+    },
+    "runs": 3
+  },
+  "scheduling_lag": {
+    "median": {
+      "count": 1500,
+      "min_us": 56,
+      "p50_us": 165,
+      "p90_us": 198,
+      "p95_us": 210,
+      "p99_us": 238,
+      "max_us": 1026,
+      "mean_us": 159.51466666666667
+    },
+    "min": {
+      "count": 1500,
+      "min_us": 54,
+      "p50_us": 163,
+      "p90_us": 198,
+      "p95_us": 209,
+      "p99_us": 229,
+      "max_us": 353,
+      "mean_us": 158.96733333333333
+    },
+    "max": {
+      "count": 1500,
+      "min_us": 57,
+      "p50_us": 169,
+      "p90_us": 202,
+      "p95_us": 212,
+      "p99_us": 240,
+      "max_us": 1584,
+      "mean_us": 162.008
+    },
+    "runs": 3
+  },
+  "internal": {
+    "source": "results/logs/cache-semantic-hit-r25.log",
+    "requests": 4502,
+    "overhead": {
+      "count": 4502,
+      "min_us": 1032,
+      "p50_us": 5846,
+      "p90_us": 7162,
+      "p95_us": 7426,
+      "p99_us": 7808,
+      "max_us": 16467,
+      "mean_us": 5704.913593958241
+    },
+    "upstream": {
+      "count": 4502,
+      "min_us": 0,
+      "p50_us": 23744,
+      "p90_us": 24128,
+      "p95_us": 24380,
+      "p99_us": 25361,
+      "max_us": 26199,
+      "mean_us": 23459.760772989783
+    },
+    "total": {
+      "count": 4502,
+      "min_us": 1032,
+      "p50_us": 29633,
+      "p90_us": 31048,
+      "p95_us": 31331,
+      "p99_us": 31828,
+      "max_us": 40266,
+      "mean_us": 29165.174366948024
+    },
+    "usage_write": {
+      "count": 4502,
+      "min_us": 533,
+      "p50_us": 2515,
+      "p90_us": 2753,
+      "p95_us": 2818,
+      "p99_us": 3099,
+      "max_us": 11276,
+      "mean_us": 2432.9271434917814
+    },
+    "backoff": {
+      "count": 4502,
+      "min_us": 0,
+      "p50_us": 0,
+      "p90_us": 0,
+      "p95_us": 0,
+      "p99_us": 0,
+      "max_us": 0,
+      "mean_us": 0
+    },
+    "embed": {
+      "count": 4500,
+      "min_us": 20856,
+      "p50_us": 23744,
+      "p90_us": 24128,
+      "p95_us": 24380,
+      "p99_us": 25361,
+      "max_us": 26199,
+      "mean_us": 23470.187333333335
+    }
+  },
+  "valid": true,
+  "labels": {
+    "gateway_cpus": "0,1,2,3",
+    "gateway_gomaxprocs": "4",
+    "loadgen_cpus": "10,11,9",
+    "mock_cpus": "4,5,6,7",
+    "postgres_cpus": "8"
+  }
+}

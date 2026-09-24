@@ -6,6 +6,17 @@
 //	  [-base-url https://api.openai.com] [-model text-embedding-3-small]
 //	  [-dims 1536] [-pairs scripts/eval-threshold/pairs.json]
 //
+// Any OpenAI-compatible embeddings endpoint works. Providers whose path is
+// not base_url + /v1/embeddings are reached with -embeddings-url, and a
+// provider with a per-minute free-tier limit with -delay:
+//
+//	GEMINI_API_KEY=... go run ./scripts/eval-threshold \
+//	  -embeddings-url https://generativelanguage.googleapis.com/v1beta/openai/embeddings \
+//	  -key-env GEMINI_API_KEY -model gemini-embedding-001 -dims 0 -delay 700ms
+//
+// The measurement characterises whichever model produced the vectors, so a
+// run against a different model justifies a threshold for that model only.
+//
 // It is run by hand, costs money, and is never part of compose or make
 // verify. Each pair is embedded exactly the way the gateway embeds a
 // request (cache.EmbeddingInput over a system + user message list), then
@@ -19,6 +30,7 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"sort"
 	"time"
@@ -60,31 +72,54 @@ func main() {
 	model := flag.String("model", "text-embedding-3-small", "embedding model")
 	dims := flag.Int("dims", 1536, "embedding dimensions (0 = model default)")
 	pairsPath := flag.String("pairs", "scripts/eval-threshold/pairs.json", "labeled pairs")
+	embedURL := flag.String("embeddings-url", "", "full embeddings URL, for providers whose path is not base-url + /v1/embeddings")
+	keyEnv := flag.String("key-env", "OPENAI_API_KEY", "environment variable holding the API key")
+	delay := flag.Duration("delay", 0, "pause between calls, for endpoints with a per-minute free-tier limit")
 	flag.Parse()
-	if err := run(*baseURL, *model, *dims, *pairsPath); err != nil {
+	opts := options{baseURL: *baseURL, model: *model, dims: *dims, pairsPath: *pairsPath,
+		embedURL: *embedURL, keyEnv: *keyEnv, delay: *delay}
+	if err := run(opts); err != nil {
 		fmt.Fprintln(os.Stderr, "eval-threshold:", err)
 		os.Exit(1)
 	}
 }
 
-func run(baseURL, model string, dims int, pairsPath string) error {
-	key := os.Getenv("OPENAI_API_KEY")
+// options are the flags, grouped so run's signature stays readable.
+type options struct {
+	baseURL, model, pairsPath string
+	dims                      int
+	embedURL, keyEnv          string
+	delay                     time.Duration
+}
+
+func run(o options) error {
+	key := os.Getenv(o.keyEnv)
 	if key == "" {
-		return fmt.Errorf("OPENAI_API_KEY is not set")
+		return fmt.Errorf("%s is not set", o.keyEnv)
 	}
-	raw, err := os.ReadFile(pairsPath)
+	raw, err := os.ReadFile(o.pairsPath)
 	if err != nil {
 		return err
 	}
 	var ds dataset
 	if err := json.Unmarshal(raw, &ds); err != nil {
-		return fmt.Errorf("parse %s: %w", pairsPath, err)
+		return fmt.Errorf("parse %s: %w", o.pairsPath, err)
 	}
-	client := openaicompat.New(baseURL, key, 30*time.Second)
+	// The gateway's own adapter by default, so the common case measures the
+	// exact code path that will serve requests.
+	client := openaicompat.New(o.baseURL, key, 30*time.Second)
+	direct := directEmbedder{url: o.embedURL, key: key, client: &http.Client{}}
 	ctx := context.Background()
 	embed := func(user string) ([]float32, error) {
+		if o.delay > 0 {
+			time.Sleep(o.delay)
+		}
 		req := &openai.ChatRequest{Messages: []openai.Message{{Role: "system", Content: ds.System}, {Role: "user", Content: user}}}
-		e, err := client.Embed(ctx, model, cache.EmbeddingInput(req), dims)
+		input := cache.EmbeddingInput(req)
+		if o.embedURL != "" {
+			return direct.Embed(ctx, o.model, input, o.dims)
+		}
+		e, err := client.Embed(ctx, o.model, input, o.dims)
 		return e.Vector, err
 	}
 	var results []scored
@@ -99,7 +134,7 @@ func run(baseURL, model string, dims int, pairsPath string) error {
 		}
 		results = append(results, scored{pair: p, Sim: mockprovider.Cosine(a, b)})
 	}
-	report(os.Stdout, model, dims, results)
+	report(os.Stdout, o.model, o.dims, results)
 	return nil
 }
 

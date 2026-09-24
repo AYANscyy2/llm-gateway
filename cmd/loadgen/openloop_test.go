@@ -151,3 +151,33 @@ func TestRunCancellation(t *testing.T) {
 		t.Error("cancellation did not stop the run promptly")
 	}
 }
+
+// TestInvalidRepetitionsExcludedFromMedians: a repetition where the
+// generator fell behind measured the generator, not the gateway. It stays in
+// the file and in the report, but it must not move the medians.
+func TestInvalidRepetitionsExcludedFromMedians(t *testing.T) {
+	good := runReport{Index: 1, Valid: true, Latency: Summary{Count: 10, P50US: 100, P99US: 200}}
+	alsoGood := runReport{Index: 2, Valid: true, Latency: Summary{Count: 10, P50US: 110, P99US: 210}}
+	bad := runReport{Index: 3, Valid: false, Invalid: []string{"lag"}, Latency: Summary{Count: 10, P50US: 90000, P99US: 99000}}
+
+	var res result
+	res.Invalid = []string{"run 3: lag"}
+	res.aggregate([]runReport{good, alsoGood, bad}, false)
+	if res.Latency.Median.P99US > 210 {
+		t.Errorf("median p99 = %d; the invalid repetition leaked into it", res.Latency.Median.P99US)
+	}
+	if len(res.Runs) != 3 {
+		t.Errorf("the invalid repetition must still be reported, got %d runs", len(res.Runs))
+	}
+	if res.Valid {
+		t.Error("a result with an invalid repetition must be marked invalid")
+	}
+
+	// If nothing is usable, report what there is rather than an empty table.
+	var only result
+	only.Invalid = []string{"run 1: lag"}
+	only.aggregate([]runReport{bad}, false)
+	if only.Latency.Median.P99US != 99000 {
+		t.Errorf("with no usable run, the numbers should still be reported: %+v", only.Latency.Median)
+	}
+}

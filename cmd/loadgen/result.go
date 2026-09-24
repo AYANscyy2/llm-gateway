@@ -77,6 +77,12 @@ type runReport struct {
 	InterChunk   *Summary       `json:"inter_chunk,omitempty"`
 	TTLB         *Summary       `json:"ttlb,omitempty"`
 	Lag          Summary        `json:"scheduling_lag"`
+	// Valid is false when this repetition's own numbers cannot be trusted
+	// (the generator fell behind, or requests were never sent). Invalid
+	// repetitions are excluded from the medians and listed in the report,
+	// rather than silently averaged in with the good ones.
+	Valid   bool     `json:"valid"`
+	Invalid []string `json:"invalid_reasons,omitempty"`
 }
 
 // internalSummary is the gateway's own view, merged in by `loadgen analyze`
@@ -255,15 +261,30 @@ func summarizeRun(idx int, raw runResult, w workload, wantStream bool, maxLagUS 
 	if r.Requests == 0 {
 		bad = append(bad, "no samples in the measurement window")
 	}
+	r.Valid, r.Invalid = len(bad) == 0, bad
 	return r, bad
 }
 
-// aggregate reduces the repetitions to medians and spreads.
+// aggregate reduces the repetitions to medians and spreads, over the
+// repetitions that are usable. A run where the generator fell behind
+// measured the generator, not the gateway, so folding it into the median
+// would quietly corrupt every figure; it stays in Runs and in the report.
 func (res *result) aggregate(runs []runReport, wantStream bool) {
 	res.Runs = runs
+	usable := make([]runReport, 0, len(runs))
+	for _, r := range runs {
+		if r.Valid {
+			usable = append(usable, r)
+		}
+	}
+	if len(usable) == 0 {
+		// Nothing usable: report what there is rather than an empty table,
+		// with the result already marked invalid.
+		usable = runs
+	}
 	pick := func(get func(runReport) *Summary) []Summary {
 		var out []Summary
-		for _, r := range runs {
+		for _, r := range usable {
 			if s := get(r); s != nil {
 				out = append(out, *s)
 			}

@@ -1,0 +1,124 @@
+goos: linux
+goarch: amd64
+pkg: llmgw/internal/ratelimit
+cpu: Intel(R) Core(TM) 5 210H
+BenchmarkReserveSameKey-3    	 3826147	       312.3 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3798106	       313.2 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3834573	       314.4 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3837502	       318.4 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3756228	       298.5 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3795650	       311.4 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3804988	       312.5 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3786739	       300.8 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3942906	       304.5 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveSameKey-3    	 3910653	       305.6 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 6333343	       181.5 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5595828	       213.2 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5625652	       208.7 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5696611	       213.0 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5626556	       212.5 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5616398	       214.2 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5617164	       213.0 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5774502	       211.4 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5621762	       213.4 ns/op	      96 B/op	       1 allocs/op
+BenchmarkReserveManyKeys-3   	 5726301	       213.5 ns/op	      96 B/op	       1 allocs/op
+PASS
+ok  	llmgw/internal/ratelimit	29.132s
+goos: linux
+goarch: amd64
+pkg: llmgw/internal/sse
+cpu: Intel(R) Core(TM) 5 210H
+BenchmarkReaderNext-3            	   83349	     14423 ns/op	 514.66 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   82783	     14471 ns/op	 512.95 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   79308	     14412 ns/op	 515.06 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   84458	     14352 ns/op	 517.20 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   84159	     14224 ns/op	 521.86 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   82485	     14456 ns/op	 513.47 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   79543	     14532 ns/op	 510.79 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   81920	     14450 ns/op	 513.71 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   84643	     14382 ns/op	 516.13 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNext-3            	   79870	     14521 ns/op	 511.20 MB/s	   20280 B/op	     200 allocs/op
+BenchmarkReaderNextMultiline-3   	   44605	     27230 ns/op	 101.06 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   45166	     26902 ns/op	 102.30 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   44241	     27407 ns/op	 100.41 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   44380	     26928 ns/op	 102.20 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   44366	     27373 ns/op	 100.54 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   43964	     27481 ns/op	 100.14 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   44512	     27132 ns/op	 101.43 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   44235	     27204 ns/op	 101.16 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   43352	     27345 ns/op	 100.64 MB/s	   10288 B/op	     514 allocs/op
+BenchmarkReaderNextMultiline-3   	   43592	     27419 ns/op	 100.37 MB/s	   10288 B/op	     514 allocs/op
+PASS
+ok  	llmgw/internal/sse	23.928s
+goos: linux
+goarch: amd64
+pkg: llmgw/internal/breaker
+cpu: Intel(R) Core(TM) 5 210H
+BenchmarkAllow/closed-3    	25818723	        46.10 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	26034824	        46.22 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	26052243	        46.23 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	25943214	        46.12 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	26016967	        46.17 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	26010546	        46.17 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	26033920	        46.27 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	26007020	        46.11 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	26043756	        46.24 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/closed-3    	26023352	        46.23 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16259680	        73.78 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16234749	        73.99 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16258064	        73.79 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16261689	        73.83 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16224086	        73.90 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16114812	        73.88 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16173050	        74.03 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16187557	        73.94 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16170704	        73.87 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllow/open-3      	16116117	        74.04 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	13015336	        90.63 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	13383602	        92.19 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	12845269	        92.54 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	12865030	        92.73 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	12836480	        90.99 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	12782678	        92.33 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	12571546	        92.12 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	13089802	        91.91 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	12941204	        91.85 ns/op	       0 B/op	       0 allocs/op
+BenchmarkAllowParallel-3   	12821685	        92.49 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	llmgw/internal/breaker	36.822s
+goos: linux
+goarch: amd64
+pkg: llmgw/internal/provider/anthropic
+cpu: Intel(R) Core(TM) 5 210H
+BenchmarkTranslateRequest-3      	 4671294	       254.6 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4743614	       254.6 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4747101	       254.3 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4736562	       253.8 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4660399	       254.0 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4485853	       261.2 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4669882	       252.9 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4454174	       259.7 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4564365	       257.5 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateRequest-3      	 4772806	       251.6 ns/op	     352 B/op	       4 allocs/op
+BenchmarkTranslateAndMarshal-3   	  416209	      2824 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  424412	      2816 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  414657	      2847 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  416371	      2818 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  409923	      2817 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  437664	      2792 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  421020	      2823 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  408085	      2829 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  428685	      2825 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateAndMarshal-3   	  416545	      2820 ns/op	    1376 B/op	       5 allocs/op
+BenchmarkTranslateResponse-3     	 4283449	       283.1 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4307029	       277.7 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4132284	       286.9 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4266499	       281.0 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4250701	       283.0 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4303665	       275.7 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4346713	       278.6 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4022654	       281.3 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4332343	       275.2 ns/op	     912 B/op	       4 allocs/op
+BenchmarkTranslateResponse-3     	 4316900	       283.5 ns/op	     912 B/op	       4 allocs/op
+PASS
+ok  	llmgw/internal/provider/anthropic	35.665s

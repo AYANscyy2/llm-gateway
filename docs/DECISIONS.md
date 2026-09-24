@@ -1026,3 +1026,60 @@ iterations from the committed raw output instead. Mock latencies (25ms
 chat, 25ms TTFT / 5ms per chunk, 20ms embeddings) are far faster than a real
 provider on purpose, to make gateway overhead a measurable fraction; the
 README has to restate the overhead against realistic provider latency.
+
+## 34. What the benchmarks showed, and what stays as it is (Phase 7a-ii)
+
+**Context.** #9 wrote the synchronous usage write "revisit only if Phase 7
+shows the DB write limiting concurrency". Phase 7 now has numbers, from
+`results/` (3 × 60s per scenario, gateway 2 physical cores, mock 2,
+Postgres 1, generator pinned to the rest).
+
+**What the numbers say.**
+
+* Added latency on the non-streaming path is **1.4ms p50 / 1.6ms p99**
+  externally, and the paired internal overhead is **973µs p50 / 1.7ms p99**,
+  of which the synchronous usage write is **879µs p50** — the majority.
+  Streaming adds **1.7ms p50 TTFT** and essentially nothing per chunk
+  (46µs p50, 324µs p99).
+* The gateway is not CPU-bound at these rates: the CPU profile under
+  `gw-json` at 200 rps shows 13% utilisation, with raw socket syscalls the
+  largest flat cost (21.8%), the upstream client 17% cumulative, the usage
+  write 8.5%, request JSON decode 6.2%.
+* Closed-loop sweep: the gateway reaches **4337 req/s at 128 workers** with
+  no errors, against **4837 req/s** straight to the mock, so ~90% of the
+  mock's own ceiling and the mock is demonstrably not the limit.
+* The exact cache tier serves **400 rps at 1.2ms p50**. The semantic tier,
+  with Postgres on one core, serves 100% of requests at 25/50/100 rps
+  (24–31ms p50) and **collapses between 100 and 200 rps**: at 200 rps, 65%
+  of lookups exceed `cache.lookup_timeout` and the cache bypasses, the
+  write queue fills and drops, and p50 goes to 417ms.
+
+**Decision.** Nothing changes in the gateway. The synchronous usage write
+(#9) stays: it costs ~0.9ms on a request whose upstream will take hundreds
+of milliseconds, and the alternative — a background batching writer — buys
+that back at the price of a flush-on-shutdown path and lost rows on a crash.
+The bench environment is not re-tuned to make the cache look better: a
+one-core Postgres is the stated environment, and the honest result is that
+the semantic tier's ceiling on this hardware is a database ceiling, not a
+gateway one.
+
+**The bypass behaviour is the design working.** #26 says the cache must
+never fail a request. At 200 rps it stopped answering and let every request
+through to the upstream, correct but useless. That is the right failure
+mode and the wrong operating point, and the README says so: the number to
+publish is the capacity, not a latency measured while the tier was giving up.
+
+**Rejected.** Raising `cache.lookup_timeout` so the 200 rps run would
+"pass": it would trade a fast bypass for a slow request and hide the
+ceiling. Giving Postgres more cores for the cache scenarios only: the
+scenarios would no longer be comparable with each other.
+
+**Consequences.** `results/*.json` and `RESULTS.md` are committed; logs
+(1.1GB) and the raw pprof are not. Per-repetition validity is recorded and
+invalid repetitions are excluded from the medians and listed. Every cache
+table carries a bypass column, because a latency measured while the cache
+bypassed is not a measurement of that tier. `scripts/eval-threshold` gained
+`-embeddings-url`, `-key-env` and `-delay` so the threshold evaluation can
+run against any OpenAI-compatible embeddings endpoint, including free tiers
+whose path is not `base_url + /v1/embeddings`; the shipped adapter's path
+contract is unchanged.

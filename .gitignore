@@ -8,3 +8,4 @@
 /results/.keys
 /results/loadgen.bin
 /results/*.pprof
+/loadgen

@@ -133,3 +133,23 @@ func TestUsFormatting(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderShowsCacheBypass: a cache scenario that bypassed most of its
+// requests did not measure the tier it is named after, and the table has to
+// say so next to the latency.
+func TestRenderShowsCacheBypass(t *testing.T) {
+	r := fixtureResult("cache-semantic-hit", 400000, 700000)
+	r.Runs = []runReport{{
+		Index: 1, Requests: 100, Valid: true,
+		CacheResults: map[string]int{"semantic-hit": 10, "bypass": 90},
+	}}
+	dir := writeResults(t, map[string]*result{"cache-semantic-hit": r})
+	out := filepath.Join(dir, "RESULTS.md")
+	if err := run([]string{"render", "-dir", dir, "-out", out}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(out)
+	if !strings.Contains(string(b), "90%") {
+		t.Errorf("bypass share not rendered:\n%s", b)
+	}
+}

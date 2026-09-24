@@ -114,23 +114,38 @@ run_scenario() { # $1 scenario, $2 file suffix (may be empty), rest: extra flags
 }
 
 # --- scenarios --------------------------------------------------------------
-for s in direct-json gw-json direct-stream gw-stream \
-         limiter-1key limiter-manykeys \
-         cache-miss cache-exact-hit cache-semantic-hit \
-         failover-503 hitrate-zipf; do
+# SCENARIOS, SEMANTIC_RATES, SKIP_SWEEP, SKIP_PROFILE and SKIP_MICRO exist so a
+# single scenario can be re-run after a change without repeating 90 minutes of
+# work, and so that partial re-runs are as reproducible as the full one.
+SCENARIOS="${SCENARIOS:-direct-json gw-json direct-stream gw-stream \
+  limiter-1key limiter-manykeys \
+  cache-miss cache-exact-hit cache-semantic-hit \
+  failover-503 hitrate-zipf}"
+for s in $SCENARIOS; do
   run_scenario "$s" ""
+done
+
+# The semantic tier's ceiling is a database question: each lookup is an HNSW
+# scan under cache.lookup_timeout, and past some rate the timeout fires and
+# the cache bypasses instead of answering. Sweeping the arrival rate is what
+# locates that point; a single rate only says "it worked" or "it didn't".
+for r in ${SEMANTIC_RATES:-25 50 100}; do
+  run_scenario cache-semantic-hit "-r$r" -rate "$r"
 done
 
 # Throughput sweep: rising worker counts until p99 degrades or errors appear.
 # The direct sweep is what proves a gateway ceiling is the gateway's.
+if [ "${SKIP_SWEEP:-0}" != "1" ]; then
 for w in $SWEEP_STEPS; do
   run_scenario sweep-gw "-w$w" -workers "$w"
   run_scenario sweep-direct "-w$w" -workers "$w"
 done
+fi
 
 # --- CPU profile under load -------------------------------------------------
 # Taken while a scenario is actually running, on the admin listener, which is
 # bound to loopback and never on the public port.
+if [ "${SKIP_PROFILE:-0}" != "1" ]; then
 echo "bench: capturing a CPU profile under load"
 taskset -c "$LOADGEN_CPUS" "$RESULTS/loadgen.bin" run \
   -scenario gw-json -gateway "$GW" -mock "$MOCK" -keys-file "$KEYFILE" \
@@ -142,6 +157,7 @@ wait $LOADPID || true
 if [ -s "$RESULTS/cpu.pprof" ]; then
   go tool pprof -top -nodecount=25 "$RESULTS/cpu.pprof" > "$RESULTS/cpu-top.txt" 2>/dev/null || true
 fi
+fi
 
 # --- microbenchmarks --------------------------------------------------------
 # Raw output is committed; bench.sh reports the median of the iterations.
@@ -149,6 +165,7 @@ fi
 # no-go.mod invocation (`go run ...@latest`) needs the network at benchmark
 # time, in a phase whose point is that the numbers come from what is
 # committed here.
+if [ "${SKIP_MICRO:-0}" != "1" ]; then
 echo "bench: microbenchmarks"
 taskset -c "$LOADGEN_CPUS" go test -run '^$' -bench . -benchmem -count=10 \
   ./internal/ratelimit/ ./internal/sse/ ./internal/breaker/ ./internal/provider/anthropic/ \
@@ -163,6 +180,7 @@ awk '
       printf "%-45s median %10.1f ns/op   min %s   max %s   (n=%d)\n", k, v[int((n+1)/2)]+0, v[1], v[n], n
     }
   }' "$RESULTS/micro.txt" | sort > "$RESULTS/micro-summary.txt" || true
+fi
 
 # --- render -----------------------------------------------------------------
 "$RESULTS/loadgen.bin" render -dir "$RESULTS" -out "$RESULTS/RESULTS.md"

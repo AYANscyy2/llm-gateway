@@ -62,6 +62,7 @@ func renderAll(b *strings.Builder, byName map[string]*result, all []*result) {
 	renderStream(b, byName)
 	renderInternal(b, all)
 	renderScenarioTable(b, "Cache tiers", byName, []string{"cache-miss", "cache-exact-hit", "cache-semantic-hit"})
+	renderSemanticCapacity(b, byName)
 	renderScenarioTable(b, "Rate limiter", byName, []string{"limiter-1key", "limiter-manykeys"})
 	renderScenarioTable(b, "Failover", byName, []string{"failover-503"})
 	renderSweep(b, byName)
@@ -205,16 +206,64 @@ func renderScenarioTable(b *strings.Builder, title string, byName map[string]*re
 		return
 	}
 	fmt.Fprintf(b, "## %s\n\n", title)
-	b.WriteString("| scenario | rate | p50 | p95 | p99 | max | spread (p99 min–max) |\n|---|---|---|---|---|---|---|\n")
+	b.WriteString("| scenario | rate | p50 | p95 | p99 | max | spread (p99 min–max) | cache bypassed |\n|---|---|---|---|---|---|---|---|\n")
 	for _, r := range present {
-		fmt.Fprintf(b, "| %s | %.0f/s | %s | %s | %s | %s | %s–%s |\n", r.label, r.Params.Rate,
+		fmt.Fprintf(b, "| %s | %.0f/s | %s | %s | %s | %s | %s–%s | %s |\n", r.label, r.Params.Rate,
 			us(r.Latency.Median.P50US), us(r.Latency.Median.P95US), us(r.Latency.Median.P99US), us(r.Latency.Median.MaxUS),
-			us(r.Latency.Min.P99US), us(r.Latency.Max.P99US))
+			us(r.Latency.Min.P99US), us(r.Latency.Max.P99US), bypassShare(r))
 	}
 	for _, r := range present {
 		fmt.Fprintf(b, "\n* `%s`: %s\n", r.label, r.Description)
 	}
 	b.WriteString("\n")
+}
+
+// renderSemanticCapacity sweeps the arrival rate through the semantic tier.
+// One rate cannot tell "the tier is slow" from "the tier gave up": each
+// lookup is an HNSW scan bounded by cache.lookup_timeout, and past some rate
+// the timeout fires and the cache bypasses instead of answering. The bypass
+// column is where that shows.
+func renderSemanticCapacity(b *strings.Builder, byName map[string]*result) {
+	var rs []*result
+	for name, r := range byName {
+		if strings.HasPrefix(name, "cache-semantic-hit") {
+			rs = append(rs, r)
+		}
+	}
+	if len(rs) < 2 {
+		return
+	}
+	slices.SortFunc(rs, func(a, c *result) int { return int(a.Params.Rate - c.Params.Rate) })
+	b.WriteString("## Semantic cache tier vs arrival rate\n\n")
+	b.WriteString("Every request is a paraphrase of one cached entry, so a working tier serves\n100% semantic hits. Postgres is pinned to a single core here.\n\n")
+	b.WriteString("| rate | p50 | p95 | p99 | gateway overhead p50 | semantic hits | cache bypassed |\n|---|---|---|---|---|---|---|\n")
+	for _, r := range rs {
+		overhead := "-"
+		if r.Internal != nil {
+			overhead = us(r.Internal.Overhead.P50US)
+		}
+		fmt.Fprintf(b, "| %.0f/s | %s | %s | %s | %s | %s | %s |\n", r.Params.Rate,
+			us(r.Latency.Median.P50US), us(r.Latency.Median.P95US), us(r.Latency.Median.P99US),
+			overhead, tierShare(r, "semantic-hit"), bypassShare(r))
+	}
+	b.WriteString("\n")
+}
+
+// tierShare is the share of requests a given cache tier answered.
+func tierShare(r *result, tier string) string {
+	total, n := 0, 0
+	for _, run := range r.Runs {
+		for t, c := range run.CacheResults {
+			total += c
+			if t == tier {
+				n += c
+			}
+		}
+	}
+	if total == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.0f%%", 100*float64(n)/float64(total))
 }
 
 func renderSweep(b *strings.Builder, byName map[string]*result) {
@@ -261,11 +310,12 @@ func renderHitRate(b *strings.Builder, byName map[string]*result) {
 	}
 	b.WriteString("## Cache hit rate under a Zipf workload\n\n")
 	fmt.Fprintf(b, "Workload: %s.\n\n", r.Params.Workload)
-	b.WriteString("| run | requests | measured hit rate | expected | exact | semantic | miss |\n|---|---|---|---|---|---|---|\n")
+	b.WriteString("| run | requests | measured hit rate | expected | exact | semantic | miss | bypass |\n|---|---|---|---|---|---|---|---|\n")
 	for _, run := range r.Runs {
-		fmt.Fprintf(b, "| %d | %d | %.1f%% | %.1f%% | %d | %d | %d |\n", run.Index, run.Requests,
+		fmt.Fprintf(b, "| %d | %d | %.1f%% | %.1f%% | %d | %d | %d | %d |\n", run.Index, run.Requests,
 			run.HitRate*100, run.ExpectedHit*100,
-			run.CacheResults["exact-hit"], run.CacheResults["semantic-hit"], run.CacheResults["miss"])
+			run.CacheResults["exact-hit"], run.CacheResults["semantic-hit"], run.CacheResults["miss"],
+			run.CacheResults["bypass"])
 	}
 	b.WriteString("\nThe hit rate is a property of this workload, not of the gateway: a different\nmix of repeats and one-offs moves it anywhere between 0 and ~1 without a line\nof gateway code changing. What the comparison checks is that the measured rate\nmatches what the generator's own distribution predicts.\n\n")
 }
@@ -285,6 +335,26 @@ func renderInvalid(b *strings.Builder, all []*result) {
 		fmt.Fprintf(b, "* **%s**: %s\n", r.label, strings.Join(r.Invalid, "; "))
 	}
 	b.WriteString("\n")
+}
+
+// bypassShare is how often the cache refused to answer and let the request
+// through untouched — a store timeout or an embedding failure. It belongs
+// next to every cache latency, because a scenario that bypassed most of its
+// requests did not measure the tier it is named after.
+func bypassShare(r *result) string {
+	total, bypass := 0, 0
+	for _, run := range r.Runs {
+		for tier, n := range run.CacheResults {
+			total += n
+			if tier == "bypass" {
+				bypass += n
+			}
+		}
+	}
+	if total == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.0f%%", 100*float64(bypass)/float64(total))
 }
 
 func row(b *strings.Builder, label string, s Spread) {

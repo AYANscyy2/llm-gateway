@@ -1,0 +1,210 @@
+{
+  "scenario": "sweep-direct",
+  "description": "The same sweep against the mock: proves the mock is not the ceiling",
+  "started_at": "2026-09-24T11:59:21.505979815+05:30",
+  "env": {
+    "git_sha": "ba8ec183b5f4e24ff09404e23bd9d780052b861d",
+    "git_dirty": true,
+    "go_version": "go1.26.4-X:nodwarf5",
+    "os": "linux",
+    "arch": "amd64",
+    "kernel": "7.0.12-arch1-1",
+    "cpu_model": "Intel(R) Core(TM) 5 210H",
+    "cpus": 12,
+    "gomaxprocs": 3,
+    "loadgen_cpus": "9-11",
+    "cpu_governor": "powersave"
+  },
+  "params": {
+    "target": "mock",
+    "url": "http://localhost:9090",
+    "model": "bench-model",
+    "mode": "closed",
+    "workers": 16,
+    "stream": false,
+    "max_tokens": 64,
+    "prompt_chars": 512,
+    "keys": 1,
+    "warmup": "10s",
+    "duration": "1m0s",
+    "repetitions": 3,
+    "workload": "unique: no prompt repeats, every request misses",
+    "mock_defaults": {
+      "bench-model X-Mock-Latency": "25ms",
+      "bench-model X-Mock-Output-Tokens": "64"
+    },
+    "max_inflight": 5000
+  },
+  "runs": [
+    {
+      "index": 1,
+      "measure_start": "2026-09-24T11:59:31.510970588+05:30",
+      "measure_end": "2026-09-24T12:00:31.510970588+05:30",
+      "requests": 35488,
+      "errors": 0,
+      "inflight_overflow": 0,
+      "throughput_rps": 591.4666666666667,
+      "statuses": {
+        "200": 35488
+      },
+      "latency": {
+        "count": 35488,
+        "min_us": 25138,
+        "p50_us": 26948,
+        "p90_us": 28136,
+        "p95_us": 28476,
+        "p99_us": 29354,
+        "max_us": 44002,
+        "mean_us": 27026.46503043282
+      },
+      "scheduling_lag": {
+        "count": 35488,
+        "min_us": 6,
+        "p50_us": 30,
+        "p90_us": 67,
+        "p95_us": 86,
+        "p99_us": 195,
+        "max_us": 2064,
+        "mean_us": 38.808470468890896
+      }
+    },
+    {
+      "index": 2,
+      "measure_start": "2026-09-24T12:00:41.530741898+05:30",
+      "measure_end": "2026-09-24T12:01:41.530741898+05:30",
+      "requests": 35392,
+      "errors": 0,
+      "inflight_overflow": 0,
+      "throughput_rps": 589.8666666666667,
+      "statuses": {
+        "200": 35392
+      },
+      "latency": {
+        "count": 35392,
+        "min_us": 25159,
+        "p50_us": 27043,
+        "p90_us": 28169,
+        "p95_us": 28505,
+        "p99_us": 29372,
+        "max_us": 36763,
+        "mean_us": 27104.631752938516
+      },
+      "scheduling_lag": {
+        "count": 35392,
+        "min_us": 5,
+        "p50_us": 31,
+        "p90_us": 74,
+        "p95_us": 89,
+        "p99_us": 233,
+        "max_us": 3992,
+        "mean_us": 42.011867088607595
+      }
+    },
+    {
+      "index": 3,
+      "measure_start": "2026-09-24T12:01:51.55547173+05:30",
+      "measure_end": "2026-09-24T12:02:51.55547173+05:30",
+      "requests": 35350,
+      "errors": 0,
+      "inflight_overflow": 0,
+      "throughput_rps": 589.1666666666666,
+      "statuses": {
+        "200": 35350
+      },
+      "latency": {
+        "count": 35350,
+        "min_us": 25123,
+        "p50_us": 27078,
+        "p90_us": 28212,
+        "p95_us": 28542,
+        "p99_us": 29358,
+        "max_us": 42399,
+        "mean_us": 27137.35487977369
+      },
+      "scheduling_lag": {
+        "count": 35350,
+        "min_us": 5,
+        "p50_us": 32,
+        "p90_us": 74,
+        "p95_us": 90,
+        "p99_us": 248,
+        "max_us": 2887,
+        "mean_us": 42.342687411598305
+      }
+    }
+  ],
+  "latency": {
+    "median": {
+      "count": 35392,
+      "min_us": 25138,
+      "p50_us": 27043,
+      "p90_us": 28169,
+      "p95_us": 28505,
+      "p99_us": 29358,
+      "max_us": 42399,
+      "mean_us": 27104.631752938516
+    },
+    "min": {
+      "count": 35350,
+      "min_us": 25123,
+      "p50_us": 26948,
+      "p90_us": 28136,
+      "p95_us": 28476,
+      "p99_us": 29354,
+      "max_us": 36763,
+      "mean_us": 27026.46503043282
+    },
+    "max": {
+      "count": 35488,
+      "min_us": 25159,
+      "p50_us": 27078,
+      "p90_us": 28212,
+      "p95_us": 28542,
+      "p99_us": 29372,
+      "max_us": 44002,
+      "mean_us": 27137.35487977369
+    },
+    "runs": 3
+  },
+  "scheduling_lag": {
+    "median": {
+      "count": 35392,
+      "min_us": 5,
+      "p50_us": 31,
+      "p90_us": 74,
+      "p95_us": 89,
+      "p99_us": 233,
+      "max_us": 2887,
+      "mean_us": 42.011867088607595
+    },
+    "min": {
+      "count": 35350,
+      "min_us": 5,
+      "p50_us": 30,
+      "p90_us": 67,
+      "p95_us": 86,
+      "p99_us": 195,
+      "max_us": 2064,
+      "mean_us": 38.808470468890896
+    },
+    "max": {
+      "count": 35488,
+      "min_us": 6,
+      "p50_us": 32,
+      "p90_us": 74,
+      "p95_us": 90,
+      "p99_us": 248,
+      "max_us": 3992,
+      "mean_us": 42.342687411598305
+    },
+    "runs": 3
+  },
+  "valid": true,
+  "labels": {
+    "gateway_cpus": "0,1,2,3",
+    "gateway_gomaxprocs": "4",
+    "loadgen_cpus": "10,11,9",
+    "mock_cpus": "4,5,6,7",
+    "postgres_cpus": "8"
+  }
+}
