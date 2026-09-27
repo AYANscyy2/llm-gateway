@@ -83,7 +83,15 @@ for _ in $(seq 1 30); do curl -fsS "$GW/healthz" >/dev/null 2>&1 && break; sleep
 curl -fsS "$GW/healthz" >/dev/null || { echo "bench: gateway not healthy" >&2; exit 1; }
 
 # One key per bucket for the many-keys scenario; the rest reuse the first.
+# A wiped database (docker compose down -v) takes api_keys with it, so a
+# stale key file would 401 every request.
 KEYFILE=$RESULTS/.keys
+if [ -s "$KEYFILE" ] && ! curl -fsS -o /dev/null -X POST "$GW/v1/chat/completions" \
+     -H "Authorization: Bearer $(head -1 "$KEYFILE")" -H 'Content-Type: application/json' \
+     -d '{"model":"bench-nocache","messages":[{"role":"user","content":"x"}],"max_tokens":1}'; then
+  echo "bench: stored keys no longer work (database wiped?), minting new ones"
+  : > "$KEYFILE"
+fi
 if [ ! -s "$KEYFILE" ]; then
   : > "$KEYFILE"
   for i in $(seq 1 16); do
@@ -96,14 +104,27 @@ echo "bench: $KEYS api keys"
 # taskset pins the generator to the cores no container is using. Without it
 # the generator and the gateway share cores and the measurement includes the
 # generator's own scheduling delay.
+# cache_rows is how many entries the semantic index already holds. It is
+# recorded with every scenario because it is not a constant: each cache
+# scenario leaves thousands of vectors behind, the next one's HNSW scans are
+# slower for it, and a latency measured without it is not reproducible. An
+# earlier run of this script reported the semantic tier serving 100% of
+# requests at 50/s in 27ms, and the identical scenario at 374ms an hour
+# later, purely because the table had grown.
+cache_rows() {
+  $COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
+    "SELECT count(*) FROM cache_entries" 2>/dev/null | tr -d ' \r' || echo "unknown"
+}
+
 run_scenario() { # $1 scenario, $2 file suffix (may be empty), rest: extra flags
   local name=$1 suffix=$2; shift 2
   local tag="$name$suffix"
+  local rows; rows=$(cache_rows)
   local started; started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   taskset -c "$LOADGEN_CPUS" "$RESULTS/loadgen.bin" run \
     -scenario "$name" -suffix "$suffix" -gateway "$GW" -mock "$MOCK" -keys-file "$KEYFILE" \
     -duration "$DURATION" -warmup "$WARMUP" -reps "$REPS" -out "$RESULTS" \
-    "${LABELS[@]}" "$@"
+    -label "cache_rows_before=$rows" "${LABELS[@]}" "$@"
   # The gateway's own bench lines for the window that just ran. --since is
   # coarse (whole seconds); loadgen analyze filters precisely, by each
   # repetition's recorded measurement window.
@@ -111,6 +132,7 @@ run_scenario() { # $1 scenario, $2 file suffix (may be empty), rest: extra flags
   if grep -q '"msg":"bench"' "$LOGS/$tag.log"; then
     "$RESULTS/loadgen.bin" analyze -result "$RESULTS/$tag.json" -log "$LOGS/$tag.log"
   fi
+  echo "bench: $tag done (cache_entries before: $rows, after: $(cache_rows))"
 }
 
 # --- scenarios --------------------------------------------------------------

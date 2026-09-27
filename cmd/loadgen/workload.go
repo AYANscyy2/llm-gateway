@@ -82,6 +82,11 @@ func (n nearDupWorkload) describe() string {
 // sharding buys is that the contention is spread 64 ways. Seeding is derived
 // from the scenario name, so a run draws the same prompts every time.
 type zipfWorkload struct {
+	// ns namespaces the corpus so that a later repetition of the same
+	// scenario does not inherit the cache the previous one filled. Without
+	// it, repetition 2 measures a warm cache and repetition 3 a warmer one,
+	// and the three are no longer three samples of the same experiment.
+	ns         string
 	corpus     int
 	s          float64 // Zipf exponent; higher = more skewed
 	nearDupPct float64
@@ -107,8 +112,8 @@ func (s *zipfShard) draw() (uint64, float64, uint64) {
 
 const zipfShards = 64
 
-func newZipfWorkload(corpus int, s, nearDupPct, uniquePct float64, seed uint64) *zipfWorkload {
-	w := &zipfWorkload{corpus: corpus, s: s, nearDupPct: nearDupPct, uniquePct: uniquePct, seed: seed}
+func newZipfWorkload(ns string, corpus int, s, nearDupPct, uniquePct float64, seed uint64) *zipfWorkload {
+	w := &zipfWorkload{ns: ns, corpus: corpus, s: s, nearDupPct: nearDupPct, uniquePct: uniquePct, seed: seed}
 	for i := range zipfShards {
 		r := rand.New(rand.NewPCG(seed, uint64(i)))
 		// v=1, imax=corpus-1: draws land in [0, corpus-1] with
@@ -122,11 +127,11 @@ func (w *zipfWorkload) prompt(i int) string {
 	k, roll, nonce := w.pool[i%zipfShards].draw()
 	switch {
 	case roll < w.uniquePct:
-		return fmt.Sprintf("one-off question %d-%d about an unrelated topic", i, nonce)
+		return fmt.Sprintf("one-off question %s-%d-%d about an unrelated topic", w.ns, i, nonce)
 	case roll < w.uniquePct+w.nearDupPct:
-		return fmt.Sprintf("@group=z%d @dist=0.03 rephrased question %d asked a different way (%d)", k, k, i)
+		return fmt.Sprintf("@group=z%s%d @dist=0.03 rephrased question %s-%d asked a different way (%d)", w.ns, k, w.ns, k, i)
 	default:
-		return fmt.Sprintf("@group=z%d question %d: explain the topic briefly", k, k)
+		return fmt.Sprintf("@group=z%s%d question %s-%d: explain the topic briefly", w.ns, k, w.ns, k)
 	}
 }
 

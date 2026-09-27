@@ -1,9 +1,9 @@
 {
   "scenario": "cache-semantic-hit",
   "description": "Every request is a paraphrase: embedding call plus an HNSW lookup",
-  "started_at": "2026-09-24T12:47:00.09662459+05:30",
+  "started_at": "2026-09-24T14:54:24.523796447+05:30",
   "env": {
-    "git_sha": "ba8ec183b5f4e24ff09404e23bd9d780052b861d",
+    "git_sha": "e72a50e56c18b256de458956729e6159687fe59d",
     "git_dirty": true,
     "go_version": "go1.26.4-X:nodwarf5",
     "os": "linux",
@@ -39,8 +39,8 @@
   "runs": [
     {
       "index": 1,
-      "measure_start": "2026-09-24T12:47:10.338825913+05:30",
-      "measure_end": "2026-09-24T12:48:10.338825913+05:30",
+      "measure_start": "2026-09-24T14:54:34.811098301+05:30",
+      "measure_end": "2026-09-24T14:55:34.811098301+05:30",
       "requests": 6000,
       "errors": 0,
       "inflight_overflow": 0,
@@ -49,42 +49,45 @@
         "200": 6000
       },
       "cache_results": {
-        "semantic-hit": 6000
+        "bypass": 5120,
+        "semantic-hit": 880
       },
       "providers": {
-        "cache": 6000
+        "cache": 880,
+        "openai-mock": 5120
       },
       "attempts": {
-        "0": 6000
+        "0": 880,
+        "1": 5120
       },
-      "cache_hit_rate": 1,
+      "cache_hit_rate": 0.14666666666666667,
       "cache_hit_rate_expected": 1,
       "latency": {
         "count": 6000,
-        "min_us": 22105,
-        "p50_us": 24542,
-        "p90_us": 25603,
-        "p95_us": 25934,
-        "p99_us": 26812,
-        "max_us": 32593,
-        "mean_us": 24552.192333333332
+        "min_us": 238257,
+        "p50_us": 384491,
+        "p90_us": 489873,
+        "p95_us": 504337,
+        "p99_us": 549750,
+        "max_us": 587635,
+        "mean_us": 385901.6915
       },
       "scheduling_lag": {
         "count": 6000,
-        "min_us": 27,
-        "p50_us": 65,
-        "p90_us": 83,
-        "p95_us": 91,
-        "p99_us": 111,
-        "max_us": 1032,
-        "mean_us": 67.20883333333333
+        "min_us": 24,
+        "p50_us": 51,
+        "p90_us": 62,
+        "p95_us": 65,
+        "p99_us": 90,
+        "max_us": 646,
+        "mean_us": 52.140166666666666
       },
       "valid": true
     },
     {
       "index": 2,
-      "measure_start": "2026-09-24T12:48:20.58416102+05:30",
-      "measure_end": "2026-09-24T12:49:20.58416102+05:30",
+      "measure_start": "2026-09-24T14:55:45.404323273+05:30",
+      "measure_end": "2026-09-24T14:56:45.404323273+05:30",
       "requests": 6000,
       "errors": 0,
       "inflight_overflow": 0,
@@ -93,42 +96,45 @@
         "200": 6000
       },
       "cache_results": {
-        "semantic-hit": 6000
+        "bypass": 5109,
+        "semantic-hit": 891
       },
       "providers": {
-        "cache": 6000
+        "cache": 891,
+        "openai-mock": 5109
       },
       "attempts": {
-        "0": 6000
+        "0": 891,
+        "1": 5109
       },
-      "cache_hit_rate": 1,
+      "cache_hit_rate": 0.1485,
       "cache_hit_rate_expected": 1,
       "latency": {
         "count": 6000,
-        "min_us": 22040,
-        "p50_us": 24408,
-        "p90_us": 25287,
-        "p95_us": 25509,
-        "p99_us": 26390,
-        "max_us": 33225,
-        "mean_us": 24403.6505
+        "min_us": 240828,
+        "p50_us": 377781,
+        "p90_us": 483073,
+        "p95_us": 494737,
+        "p99_us": 508486,
+        "max_us": 533277,
+        "mean_us": 378830.3848333333
       },
       "scheduling_lag": {
         "count": 6000,
         "min_us": 26,
-        "p50_us": 63,
-        "p90_us": 80,
-        "p95_us": 87,
-        "p99_us": 115,
-        "max_us": 506,
-        "mean_us": 64.8425
+        "p50_us": 50,
+        "p90_us": 60,
+        "p95_us": 63,
+        "p99_us": 71,
+        "max_us": 991,
+        "mean_us": 50.4265
       },
       "valid": true
     },
     {
       "index": 3,
-      "measure_start": "2026-09-24T12:49:30.839318675+05:30",
-      "measure_end": "2026-09-24T12:50:30.839318675+05:30",
+      "measure_start": "2026-09-24T14:56:56.075703845+05:30",
+      "measure_end": "2026-09-24T14:57:56.075703845+05:30",
       "requests": 6000,
       "errors": 0,
       "inflight_overflow": 0,
@@ -137,35 +143,38 @@
         "200": 6000
       },
       "cache_results": {
-        "semantic-hit": 6000
+        "bypass": 5116,
+        "semantic-hit": 884
       },
       "providers": {
-        "cache": 6000
+        "cache": 884,
+        "openai-mock": 5116
       },
       "attempts": {
-        "0": 6000
+        "0": 884,
+        "1": 5116
       },
-      "cache_hit_rate": 1,
+      "cache_hit_rate": 0.14733333333333334,
       "cache_hit_rate_expected": 1,
       "latency": {
         "count": 6000,
-        "min_us": 22023,
-        "p50_us": 24615,
-        "p90_us": 25526,
-        "p95_us": 25842,
-        "p99_us": 26623,
-        "max_us": 34369,
-        "mean_us": 24573.677
+        "min_us": 241917,
+        "p50_us": 378536,
+        "p90_us": 483834,
+        "p95_us": 495687,
+        "p99_us": 509220,
+        "max_us": 525539,
+        "mean_us": 379730.01866666664
       },
       "scheduling_lag": {
         "count": 6000,
-        "min_us": 28,
-        "p50_us": 66,
-        "p90_us": 85,
-        "p95_us": 91,
-        "p99_us": 106,
-        "max_us": 307,
-        "mean_us": 67.96633333333334
+        "min_us": 27,
+        "p50_us": 56,
+        "p90_us": 65,
+        "p95_us": 69,
+        "p99_us": 82,
+        "max_us": 2647,
+        "mean_us": 56.59733333333333
       },
       "valid": true
     }
@@ -173,114 +182,114 @@
   "latency": {
     "median": {
       "count": 6000,
-      "min_us": 22040,
-      "p50_us": 24542,
-      "p90_us": 25526,
-      "p95_us": 25842,
-      "p99_us": 26623,
-      "max_us": 33225,
-      "mean_us": 24552.192333333332
+      "min_us": 240828,
+      "p50_us": 378536,
+      "p90_us": 483834,
+      "p95_us": 495687,
+      "p99_us": 509220,
+      "max_us": 533277,
+      "mean_us": 379730.01866666664
     },
     "min": {
       "count": 6000,
-      "min_us": 22023,
-      "p50_us": 24408,
-      "p90_us": 25287,
-      "p95_us": 25509,
-      "p99_us": 26390,
-      "max_us": 32593,
-      "mean_us": 24403.6505
+      "min_us": 238257,
+      "p50_us": 377781,
+      "p90_us": 483073,
+      "p95_us": 494737,
+      "p99_us": 508486,
+      "max_us": 525539,
+      "mean_us": 378830.3848333333
     },
     "max": {
       "count": 6000,
-      "min_us": 22105,
-      "p50_us": 24615,
-      "p90_us": 25603,
-      "p95_us": 25934,
-      "p99_us": 26812,
-      "max_us": 34369,
-      "mean_us": 24573.677
+      "min_us": 241917,
+      "p50_us": 384491,
+      "p90_us": 489873,
+      "p95_us": 504337,
+      "p99_us": 549750,
+      "max_us": 587635,
+      "mean_us": 385901.6915
     },
     "runs": 3
   },
   "scheduling_lag": {
     "median": {
       "count": 6000,
-      "min_us": 27,
-      "p50_us": 65,
-      "p90_us": 83,
-      "p95_us": 91,
-      "p99_us": 111,
-      "max_us": 506,
-      "mean_us": 67.20883333333333
+      "min_us": 26,
+      "p50_us": 51,
+      "p90_us": 62,
+      "p95_us": 65,
+      "p99_us": 82,
+      "max_us": 991,
+      "mean_us": 52.140166666666666
     },
     "min": {
       "count": 6000,
-      "min_us": 26,
-      "p50_us": 63,
-      "p90_us": 80,
-      "p95_us": 87,
-      "p99_us": 106,
-      "max_us": 307,
-      "mean_us": 64.8425
+      "min_us": 24,
+      "p50_us": 50,
+      "p90_us": 60,
+      "p95_us": 63,
+      "p99_us": 71,
+      "max_us": 646,
+      "mean_us": 50.4265
     },
     "max": {
       "count": 6000,
-      "min_us": 28,
-      "p50_us": 66,
-      "p90_us": 85,
-      "p95_us": 91,
-      "p99_us": 115,
-      "max_us": 1032,
-      "mean_us": 67.96633333333334
+      "min_us": 27,
+      "p50_us": 56,
+      "p90_us": 65,
+      "p95_us": 69,
+      "p99_us": 90,
+      "max_us": 2647,
+      "mean_us": 56.59733333333333
     },
     "runs": 3
   },
   "internal": {
     "source": "results/logs/cache-semantic-hit-r100.log",
-    "requests": 18000,
+    "requests": 18017,
     "overhead": {
-      "count": 18000,
-      "min_us": 897,
-      "p50_us": 1774,
-      "p90_us": 2126,
-      "p95_us": 2322,
-      "p99_us": 3570,
-      "max_us": 11260,
-      "mean_us": 1831.8539444444446
+      "count": 18017,
+      "min_us": 200647,
+      "p50_us": 228794,
+      "p90_us": 254120,
+      "p95_us": 262285,
+      "p99_us": 311928,
+      "max_us": 506093,
+      "mean_us": 234261.23616584338
     },
     "upstream": {
-      "count": 18000,
-      "min_us": 20556,
-      "p50_us": 21987,
-      "p90_us": 22635,
-      "p95_us": 22810,
-      "p99_us": 23323,
-      "max_us": 24854,
-      "mean_us": 22018.20711111111
+      "count": 18017,
+      "min_us": 20524,
+      "p50_us": 47066,
+      "p90_us": 48653,
+      "p95_us": 49519,
+      "p99_us": 51850,
+      "max_us": 65444,
+      "mean_us": 43555.216906255206
     },
     "total": {
-      "count": 18000,
-      "min_us": 21634,
-      "p50_us": 23867,
-      "p90_us": 24731,
-      "p95_us": 25044,
-      "p99_us": 25870,
-      "max_us": 33743,
-      "mean_us": 23850.55961111111
+      "count": 18017,
+      "min_us": 234964,
+      "p50_us": 275081,
+      "p90_us": 286858,
+      "p95_us": 301298,
+      "p99_us": 348191,
+      "max_us": 552858,
+      "mean_us": 277816.9570405728
     },
     "usage_write": {
-      "count": 18000,
-      "min_us": 358,
-      "p50_us": 630,
-      "p90_us": 751,
-      "p95_us": 810,
-      "p99_us": 1194,
-      "max_us": 10132,
-      "mean_us": 660.1251111111111
+      "count": 18017,
+      "min_us": 285,
+      "p50_us": 14719,
+      "p90_us": 92514,
+      "p95_us": 97739,
+      "p99_us": 107012,
+      "max_us": 161541,
+      "mean_us": 27750.244602320032
     },
     "backoff": {
-      "count": 18000,
+      "count": 18017,
       "min_us": 0,
       "p50_us": 0,
       "p90_us": 0,
@@ -290,14 +299,14 @@
       "mean_us": 0
     },
     "embed": {
-      "count": 18000,
-      "min_us": 20556,
-      "p50_us": 21987,
-      "p90_us": 22635,
-      "p95_us": 22810,
-      "p99_us": 23323,
-      "max_us": 24854,
-      "mean_us": 22018.20711111111
+      "count": 17951,
+      "min_us": 20490,
+      "p50_us": 21351,
+      "p90_us": 22805,
+      "p95_us": 23696,
+      "p99_us": 26088,
+      "max_us": 39964,
+      "mean_us": 21649.134421480696
     }
   },
   "valid": true,

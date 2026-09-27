@@ -139,7 +139,7 @@ func cmdRun(args []string) error {
 			Target: sc.Target, URL: url, Model: sc.Model, Mode: modeOf(sc), Rate: sc.Rate, Workers: sc.Workers,
 			Stream: sc.Stream, MaxTokens: sc.MaxTokens, PromptChars: benchPrompt, Keys: len(keys),
 			Warmup: warmup.String(), Duration: duration.String(), Repetitions: *reps,
-			Workload: sc.Workload().describe(), MockDefaults: flattenDefaults(sc.MockDefaults), MaxInflight: *maxInflight,
+			Workload: sc.Workload(1).describe(), MockDefaults: flattenDefaults(sc.MockDefaults), MaxInflight: *maxInflight,
 		},
 	}
 
@@ -149,7 +149,7 @@ func cmdRun(args []string) error {
 			res.Invalid = append(res.Invalid, "interrupted before repetition "+itoa(i))
 			break
 		}
-		w := sc.Workload()
+		w := sc.Workload(i)
 		base := chatRequest{Model: sc.Model, MaxTokens: sc.MaxTokens, Stream: sc.Stream}
 		if sc.Stream {
 			base.StreamOptions = &struct {

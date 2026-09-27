@@ -42,8 +42,8 @@ func TestWorkloadShapes(t *testing.T) {
 // generators built from the same seed must draw the same prompts.
 func TestZipfSkewAndDeterminism(t *testing.T) {
 	const n = 200
-	a := newZipfWorkload(1000, 1.1, 0, 0, 42)
-	b := newZipfWorkload(1000, 1.1, 0, 0, 42)
+	a := newZipfWorkload("t", 1000, 1.1, 0, 0, 42)
+	b := newZipfWorkload("t", 1000, 1.1, 0, 0, 42)
 	counts := map[string]int{}
 	for i := range n {
 		pa, pb := a.prompt(i), b.prompt(i)
@@ -63,7 +63,7 @@ func TestZipfSkewAndDeterminism(t *testing.T) {
 		t.Errorf("%d distinct prompts in %d draws: nothing repeated", len(counts), n)
 	}
 	// A different seed must not reproduce the same sequence.
-	c := newZipfWorkload(1000, 1.1, 0, 0, 43)
+	c := newZipfWorkload("t", 1000, 1.1, 0, 0, 43)
 	same := 0
 	for i := range n {
 		if c.prompt(i) == a.prompt(i) {
@@ -76,7 +76,7 @@ func TestZipfSkewAndDeterminism(t *testing.T) {
 }
 
 func TestZipfMixRatios(t *testing.T) {
-	w := newZipfWorkload(500, 1.1, 0.2, 0.2, stableSeed("mix"))
+	w := newZipfWorkload("t", 500, 1.1, 0.2, 0.2, stableSeed("mix"))
 	const n = 20000
 	var unique, nearDup, verbatim int
 	for i := range n {
@@ -108,7 +108,7 @@ func TestZipfMixRatios(t *testing.T) {
 // TestZipfConcurrent: prompts are drawn from many goroutines at the rates
 // being measured, so a shared unguarded generator would be a data race.
 func TestZipfConcurrent(t *testing.T) {
-	w := newZipfWorkload(100, 1.2, 0.2, 0.2, 7)
+	w := newZipfWorkload("t", 100, 1.2, 0.2, 0.2, 7)
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Add(1)
@@ -141,5 +141,37 @@ func TestStableSeedIsStable(t *testing.T) {
 	}
 	if stableSeed("gw-json") == stableSeed("gw-stream") {
 		t.Error("different scenarios must not share a seed")
+	}
+}
+
+// TestRepetitionsDoNotReplayPrompts is a regression test for a real defect in
+// the first full benchmark run: every repetition of a scenario generated the
+// same prompts, so repetition 2 of "no prompt ever repeats" found repetition
+// 1's answers in the cache. Run 3 of cache-miss was 88% cache hits, and the
+// median across repetitions was reported as the miss path.
+func TestRepetitionsDoNotReplayPrompts(t *testing.T) {
+	all := scenarios()
+	for _, name := range []string{"cache-miss", "gw-json", "hitrate-zipf"} {
+		t.Run(name, func(t *testing.T) {
+			sc, ok := all[name]
+			if !ok {
+				t.Fatalf("scenario %q missing", name)
+			}
+			first, second := sc.Workload(1), sc.Workload(2)
+			overlap := 0
+			for i := range 200 {
+				if first.prompt(i) == second.prompt(i) {
+					overlap++
+				}
+			}
+			if overlap > 0 {
+				t.Errorf("%d of 200 prompts repeat across repetitions; repetition 2 would measure a cache warmed by repetition 1", overlap)
+			}
+		})
+	}
+	// A scenario whose whole point is repetition must still repeat.
+	sc := all["cache-exact-hit"]
+	if sc.Workload(1).prompt(0) != sc.Workload(2).prompt(7) {
+		t.Error("cache-exact-hit must send the same prompt in every repetition")
 	}
 }

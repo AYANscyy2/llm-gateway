@@ -35,8 +35,11 @@ type scenario struct {
 	// MockDefaults are installed before the run, keyed by upstream model.
 	MockDefaults map[string]map[string]string
 	// Workload decides which prompts repeat, which is what decides the
-	// cache hit rate.
-	Workload func() workload
+	// cache hit rate. It takes the repetition number so that a scenario
+	// whose point is "nothing repeats" can start each repetition with
+	// prompts the cache has never seen; otherwise repetition 2 replays
+	// repetition 1's prompts and measures the hit path instead.
+	Workload func(run int) workload
 	// Prime, when set, is the tier a priming request must reach before the
 	// run starts ("exact-hit" or "semantic-hit"): cache writes are async,
 	// so a hit scenario that started immediately would measure misses.
@@ -80,55 +83,55 @@ func scenarios() map[string]scenario {
 			Name: "direct-json", Desc: "Baseline: generator straight to the mock, non-streaming",
 			Target: "mock", Model: upstreamModel, Rate: 200, MaxTokens: 64, Keys: 1,
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "direct"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("direct-r%d", run)} },
 		},
 		{
 			Name: "gw-json", Desc: "Gateway, non-streaming, cache off: the added-latency headline",
 			Target: "gateway", Model: "bench-nocache", Rate: 200, MaxTokens: 64, Keys: 1,
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "gw"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("gw-r%d", run)} },
 		},
 		{
 			Name: "direct-stream", Desc: "Baseline: generator straight to the mock, streaming",
 			Target: "mock", Model: upstreamModel, Stream: true, Rate: 100, MaxTokens: 64, Keys: 1,
 			MockDefaults: map[string]map[string]string{upstreamModel: streamDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "direct-s"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("direct-s-r%d", run)} },
 		},
 		{
 			Name: "gw-stream", Desc: "Gateway, streaming: added TTFT, inter-chunk delay and TTLB",
 			Target: "gateway", Model: "bench-nocache", Stream: true, Rate: 100, MaxTokens: 64, Keys: 1,
 			MockDefaults: map[string]map[string]string{upstreamModel: streamDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "gw-s"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("gw-s-r%d", run)} },
 		},
 		{
 			Name: "limiter-1key", Desc: "All load on one rate-limit bucket: the limiter's contention cost",
 			Target: "gateway", Model: "bench-nocache", Rate: 400, MaxTokens: 64, Keys: 1,
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "lim1"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("lim1-r%d", run)} },
 		},
 		{
 			Name: "limiter-manykeys", Desc: "Same rate spread over many keys: the bucket index's cost",
 			Target: "gateway", Model: "bench-nocache", Rate: 400, MaxTokens: 64, Keys: 0, // 0 = all supplied keys
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "limN"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("limN-r%d", run)} },
 		},
 		{
 			Name: "cache-miss", Desc: "Cache on, no prompt ever repeats: miss path including the embedding call",
 			Target: "gateway", Model: "bench-cache", Rate: 100, MaxTokens: 64, Keys: 1,
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults, embedModel: embedDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "miss"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("miss-r%d", run)} },
 		},
 		{
 			Name: "cache-exact-hit", Desc: "Every request repeats one prompt: exact tier, no upstream, no embedding",
 			Target: "gateway", Model: "bench-cache", Rate: 400, MaxTokens: 64, Keys: 1, Prime: "exact-hit",
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults, embedModel: embedDefaults},
-			Workload:     func() workload { return fixedWorkload{text: "the one cached question"} },
+			Workload:     func(int) workload { return fixedWorkload{text: "the one cached question"} },
 		},
 		{
 			Name: "cache-semantic-hit", Desc: "Every request is a paraphrase: embedding call plus an HNSW lookup",
 			Target: "gateway", Model: "bench-cache", Rate: 200, MaxTokens: 64, Keys: 1, Prime: "semantic-hit",
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults, embedModel: embedDefaults},
-			Workload:     func() workload { return nearDupWorkload{group: "sem", dist: 0.03} },
+			Workload:     func(int) workload { return nearDupWorkload{group: "sem", dist: 0.03} },
 		},
 		{
 			Name: "failover-503", Desc: "Primary always 503: retry, then failover to the second target",
@@ -137,26 +140,26 @@ func scenarios() map[string]scenario {
 				upstreamModel: chatDefaults,
 				downModel:     {"X-Mock-Status": "503"},
 			},
-			Workload: func() workload { return uniqueWorkload{prefix: "fo"} },
+			Workload: func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("fo-r%d", run)} },
 		},
 		{
 			Name: "sweep-gw", Desc: "Closed-loop sweep against the gateway: where p99 breaks",
 			Target: "gateway", Model: "bench-nocache", Mode: "closed", Workers: 16, MaxTokens: 64, Keys: 0,
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "sweep"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("sweep-r%d", run)} },
 		},
 		{
 			Name: "sweep-direct", Desc: "The same sweep against the mock: proves the mock is not the ceiling",
 			Target: "mock", Model: upstreamModel, Mode: "closed", Workers: 16, MaxTokens: 64, Keys: 1,
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults},
-			Workload:     func() workload { return uniqueWorkload{prefix: "sweep-d"} },
+			Workload:     func(run int) workload { return uniqueWorkload{prefix: fmt.Sprintf("sweep-d-r%d", run)} },
 		},
 		{
 			Name: "hitrate-zipf", Desc: "Zipf mix of repeats, paraphrases and one-offs: measured vs expected hit rate",
 			Target: "gateway", Model: "bench-cache", Rate: 200, MaxTokens: 64, Keys: 1,
 			MockDefaults: map[string]map[string]string{upstreamModel: chatDefaults, embedModel: embedDefaults},
-			Workload: func() workload {
-				return newZipfWorkload(1000, 1.1, 0.2, 0.2, stableSeed("hitrate-zipf"))
+			Workload: func(run int) workload {
+				return newZipfWorkload(fmt.Sprintf("r%d", run), 1000, 1.1, 0.2, 0.2, stableSeed("hitrate-zipf"))
 			},
 		},
 	}

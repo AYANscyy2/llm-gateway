@@ -206,9 +206,9 @@ func renderScenarioTable(b *strings.Builder, title string, byName map[string]*re
 		return
 	}
 	fmt.Fprintf(b, "## %s\n\n", title)
-	b.WriteString("| scenario | rate | p50 | p95 | p99 | max | spread (p99 min–max) | cache bypassed |\n|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| scenario | rate | index rows | p50 | p95 | p99 | max | spread (p99 min–max) | cache bypassed |\n|---|---|---|---|---|---|---|---|---|\n")
 	for _, r := range present {
-		fmt.Fprintf(b, "| %s | %.0f/s | %s | %s | %s | %s | %s–%s | %s |\n", r.label, r.Params.Rate,
+		fmt.Fprintf(b, "| %s | %.0f/s | %s | %s | %s | %s | %s | %s–%s | %s |\n", r.label, r.Params.Rate, label(r, "cache_rows_before"),
 			us(r.Latency.Median.P50US), us(r.Latency.Median.P95US), us(r.Latency.Median.P99US), us(r.Latency.Median.MaxUS),
 			us(r.Latency.Min.P99US), us(r.Latency.Max.P99US), bypassShare(r))
 	}
@@ -236,17 +236,27 @@ func renderSemanticCapacity(b *strings.Builder, byName map[string]*result) {
 	slices.SortFunc(rs, func(a, c *result) int { return int(a.Params.Rate - c.Params.Rate) })
 	b.WriteString("## Semantic cache tier vs arrival rate\n\n")
 	b.WriteString("Every request is a paraphrase of one cached entry, so a working tier serves\n100% semantic hits. Postgres is pinned to a single core here.\n\n")
-	b.WriteString("| rate | p50 | p95 | p99 | gateway overhead p50 | semantic hits | cache bypassed |\n|---|---|---|---|---|---|---|\n")
+	b.WriteString("Index size is a second variable and is reported with the rate: each lookup\nis an HNSW scan, so the same rate against a larger `cache_entries` table is\na different measurement.\n\n")
+	b.WriteString("| rate | index rows | p50 | p95 | p99 | gateway overhead p50 | semantic hits | cache bypassed |\n|---|---|---|---|---|---|---|---|\n")
 	for _, r := range rs {
 		overhead := "-"
 		if r.Internal != nil {
 			overhead = us(r.Internal.Overhead.P50US)
 		}
-		fmt.Fprintf(b, "| %.0f/s | %s | %s | %s | %s | %s | %s |\n", r.Params.Rate,
+		fmt.Fprintf(b, "| %.0f/s | %s | %s | %s | %s | %s | %s | %s |\n", r.Params.Rate,
+			label(r, "cache_rows_before"),
 			us(r.Latency.Median.P50US), us(r.Latency.Median.P95US), us(r.Latency.Median.P99US),
 			overhead, tierShare(r, "semantic-hit"), bypassShare(r))
 	}
 	b.WriteString("\n")
+}
+
+// label reads one recorded label, or "-" when the run predates it.
+func label(r *result, key string) string {
+	if v, ok := r.Labels[key]; ok && v != "" {
+		return v
+	}
+	return "-"
 }
 
 // tierShare is the share of requests a given cache tier answered.
