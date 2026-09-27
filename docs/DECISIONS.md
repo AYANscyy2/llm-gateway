@@ -1083,3 +1083,52 @@ bypassed is not a measurement of that tier. `scripts/eval-threshold` gained
 run against any OpenAI-compatible embeddings endpoint, including free tiers
 whose path is not `base_url + /v1/embeddings`; the shipped adapter's path
 contract is unchanged.
+
+## 35. The semantic lookup never reaches its HNSW index (Phase 7b)
+
+**Context.** #28 built the semantic tier as one statement: filter by key,
+model, params hash, embedding model and freshness, order by cosine distance,
+limit 1, with `hnsw.iterative_scan` set so a key's entry buried under other
+keys' vectors is still found. The risk noted there was filtered ANN
+behaviour. Phase 7's benchmarks made it concrete: the tier serves 200 req/s
+against a two-row table and is unusable at 50 req/s against four thousand
+rows.
+
+**What the plan says.** `EXPLAIN (ANALYZE)` against a 4,623-row table where
+every row shares one `key_id`, so the filter matches everything:
+
+| query | plan | time |
+|---|---|---|
+| order by distance, no filters | Seq Scan | 28.2 ms |
+| same, `enable_seqscan = off` | **HNSW Index Scan** | **2.0 ms** |
+| the real lookup, with filters | Seq Scan → Sort | 29.9 ms |
+| same, `enable_seqscan = off` | `expires_at` btree → Sort | 29.9 ms |
+
+Postgres costs a sequential scan below the HNSW index scan at this table
+size and computes 4,623 cosine distances over 1536 dimensions per lookup. The
+index is present and valid and answers the same question 14× faster. With the
+real predicates it is not chosen even with sequential scans disabled: the
+btree on `expires_at` plus a sort costs less than the vector index.
+
+**Decision.** Record it, publish it, and do not fix it inside Phase 7. The
+phase's remit is measurement and the README; a query redesign is its own
+change with its own tests, and shipping it as an unplanned edit at the end of
+a benchmarking phase is how a measured result becomes an unmeasured one. The
+README states the defect with the plan output, the Zipf hit-rate scenario is
+reported as **blocked** rather than published at 0%, and fixing the lookup is
+the first item under "what I'd do differently at scale".
+
+**Rejected.** Raising `cache.lookup_timeout` so the runs stop bypassing:
+trades a fast bypass for a slow request and hides the problem. Dropping the
+`expires_at` btree to make the vector index look cheaper: a guess at the
+planner, untested, and it would not explain the no-filter case where a
+sequential scan is still preferred. Quietly re-running the benchmarks at a
+table size small enough to look good: that is the uncontrolled measurement
+this phase exists to eliminate.
+
+**Consequences.** `cache_entries` row count is now recorded with every
+benchmark scenario and rendered beside every cache latency, because index size
+is a variable of the measurement and not a constant. The semantic tier's
+honest current claim is "correct, and fast while the index is small"; its
+capacity is a few thousand entries until the lookup is reshaped. The exact
+tier is unaffected — it is a btree lookup and serves 400 req/s at 1.3 ms.

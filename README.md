@@ -554,6 +554,62 @@ recorded alternative.
   legitimately differ. A monthly reconciliation job turns that from a
   surprise into a known, measured delta.
 
+## Definition-of-done check
+
+`docker compose up` has to work on a machine that has never seen this project.
+Verified by cloning into an empty temporary directory, with all volumes
+destroyed first, and running nothing but the two documented commands:
+
+```console
+$ docker compose down -v
+ Volume llm_gate_pgdata  Removed
+ Network llm_gate_default  Removed
+
+$ git clone <repo> /tmp/tmp.lgkoV8Sde4/llmgw && cd /tmp/tmp.lgkoV8Sde4/llmgw
+$ docker compose up --build -d --wait
+ Container llmgw-postgres-1      Healthy
+ Container llmgw-mockprovider-1  Healthy
+ Container llmgw-gateway-1       Healthy
+
+$ ./scripts/smoke.sh
+status: 200
+{"id":"chatcmpl-...","object":"chat.completion",...,"usage":{"prompt_tokens":3,"completion_tokens":8,"total_tokens":11}}
+cache status: 200 x-llmgw-cache: exact-hit x-llmgw-provider: cache x-llmgw-attempts: 0
+semantic status: 200 x-llmgw-cache: semantic-hit x-llmgw-cache-similarity: 0.9700
+stream status: 200
+rate limit statuses: 200 200 429
+failover status: 200 x-llmgw-attempts: 3 x-llmgw-provider: anthropic-mock
+breaker status: 200 x-llmgw-attempts: 1 x-llmgw-provider: anthropic-mock  primary calls before/after: 11 11
+
+     request_id     |    provider    |      upstream_model       | attempts | stream |    status    | prompt_tokens | completion_tokens | usage_source | latency_ms | ttft_ms
+--------------------+----------------+---------------------------+----------+--------+--------------+---------------+-------------------+--------------+------------+---------
+ smoke-1            | openai-mock    | gpt-4o-mini               |        1 | f      | completed    |             3 |                 8 | provider     |          3 |
+ smoke-cache-hit    | cache          |                           |        0 | f      | cache_hit    |             0 |                 0 | provider     |          0 |
+ smoke-cache-stream | cache          |                           |        0 | t      | cache_hit    |             0 |                 0 | provider     |          0 |       0
+ smoke-sem-miss     | openai-mock    | gpt-4o-mini               |        1 | f      | completed    |             4 |                 8 | provider     |          1 |
+ smoke-sem-hit      | cache          |                           |        0 | f      | cache_hit    |             0 |                 0 | provider     |          2 |
+ smoke-3            | anthropic-mock | claude-sonnet-5           |        1 | f      | completed    |             1 |                 8 | provider     |          0 |
+ smoke-2            | openai-mock    | gpt-4o-mini               |        1 | t      | completed    |             1 |                 8 | provider     |          2 |       2
+ smoke-rl-1         | openai-mock    | gpt-4o-mini               |        1 | f      | completed    |             1 |                 8 | provider     |          2 |
+ smoke-rl-2         | cache          |                           |        0 | f      | cache_hit    |             0 |                 0 | provider     |          0 |
+ smoke-rl-3         | openai-mock    | gpt-4o-mini               |        0 | f      | rate_limited |             0 |                 0 | estimated    |          0 |
+ smoke-failover     | anthropic-mock | claude-haiku-4-5-20251001 |        3 | f      | completed    |             1 |                 8 | provider     |         72 |
+ smoke-br-1         | anthropic-mock | claude-haiku-4-5-20251001 |        3 | f      | completed    |             1 |                 8 | provider     |         62 |
+ smoke-br-2         | anthropic-mock | claude-haiku-4-5-20251001 |        2 | f      | completed    |             1 |                 8 | provider     |        129 |
+ smoke-br-3         | anthropic-mock | claude-haiku-4-5-20251001 |        1 | f      | completed    |             1 |                 8 | provider     |          2 |
+ smoke-breaker      | anthropic-mock | claude-haiku-4-5-20251001 |        1 | f      | completed    |             1 |                 8 | provider     |          1 |
+(15 rows)
+
+SMOKE OK
+```
+
+Every row above is a live assertion, not a printout: the script fails if the
+cache does not report a hit on the second identical request, if the
+semantic hit's similarity is not 0.97, if the third request under an `rpm: 2`
+key is not a 429, if the failover response is not served by the second
+provider after three attempts, or if the open breaker's primary receives a
+single further call.
+
 ---
 
 ## Development
