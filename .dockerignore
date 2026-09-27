@@ -1,0 +1,9 @@
+# The build context is sent to the daemon on every `docker compose build`.
+# results/ holds benchmark logs (over a gigabyte of them) and none of it is
+# needed to compile the binaries, so it would be pure transfer cost on every
+# build — including the rebuild inside scripts/bench.sh.
+results/
+.git/
+docs/
+README.md
+*.md

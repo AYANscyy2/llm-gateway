@@ -246,7 +246,7 @@ accordingly (see [Caveats](#caveats)).
 | `gw-json` (200 req/s) | **973 µs** | 1.2 ms | 1.7 ms | 879 µs |
 | `gw-stream` (100 req/s) | 2.6 ms | 3.4 ms | 4.4 ms | 749 µs |
 | `cache-exact-hit` (400 req/s) | 751 µs | 1.0 ms | 2.6 ms | 529 µs |
-| `limiter-manykeys` (400 req/s) | 541 µs | 826 µs | 1.5 ms | 472 µs |
+| `limiter-manykeys` (400 req/s) | 541 µs | 803 µs | 1.5 ms | 472 µs |
 
 The single largest component of the gateway's own overhead is the
 **synchronous Postgres usage write** — roughly 0.5–0.9 ms of it. Everything
@@ -271,37 +271,82 @@ pull loop adds tens of microseconds to it.
 
 ### Cache
 
-| scenario | p50 | p95 | p99 | cache bypassed |
-|---|---|---|---|---|
-| exact hit (400 req/s) | **1.2 ms** | 1.7 ms | 3.6 ms | 0 % |
-| miss, incl. embedding (100 req/s) | 51.3 ms | 396.3 ms | 465.8 ms | 4 % |
+| scenario | index rows | p50 | p95 | p99 | cache bypassed |
+|---|---|---|---|---|---|
+| exact hit (400 req/s) | 0 | **1.3 ms** | 1.9 ms | 3.2 ms | 0 % |
+| miss, incl. embedding (100 req/s) | 2 | 330.3 ms | 449.3 ms | 483.5 ms | 12 % |
 
-An exact hit costs about 1.2 ms end to end and makes no upstream call at all.
-The miss path pays the 25 ms completion plus the 20 ms embedding, and its
-tail is Postgres under pressure on one core.
+An exact hit costs 1.3 ms end to end, makes no upstream call and pays for no
+embedding. The miss path is a different story: it should cost the 25 ms
+completion plus the 20 ms embedding, and instead costs 330 ms at 100 req/s
+with 12 % of lookups already timing out. The reason is below, and it is not
+the gateway.
 
-**The semantic tier has a ceiling, and it is the database's.** Each lookup is
-an HNSW scan bounded by `cache.lookup_timeout`; past some arrival rate the
-timeout fires and the cache bypasses rather than answering. Sweeping the rate
-locates it:
+**Every cache row carries an index-size column** because the number of rows
+in `cache_entries` turned out to matter more than the arrival rate, and a
+latency measured without it is not reproducible. An earlier version of these
+benchmarks reported the semantic tier serving 100 % of requests at 50 req/s
+in 27 ms, and the identical scenario at 376 ms an hour later, purely because
+earlier scenarios had left rows behind.
 
-| rate | p50 | gateway overhead p50 | semantic hits | cache bypassed |
-|---|---|---|---|---|
-| 25/s | 31.2 ms | 5.8 ms | 100 % | 0 % |
-| 50/s | 26.7 ms | 2.7 ms | 100 % | 0 % |
-| 100/s | 24.5 ms | 1.8 ms | **100 %** | 0 % |
-| 200/s | 417.5 ms | 432.8 ms | **0 %** | **65 %** |
+#### The semantic tier: rate is not the variable, index size is
 
-At 200 req/s against a single Postgres core the tier stops answering
-entirely: 65 % of lookups time out, the write queue fills and drops, and the
-417 ms p50 is the cost of *giving up*, not the cost of a semantic hit. That is
-the designed failure mode — the cache may never fail a request
-([#26](docs/DECISIONS.md)) — at the wrong operating point. The number worth
-quoting is the capacity: **this tier serves 100 % of requests up to 100 req/s
-on one database core**, and the ceiling is between 100 and 200.
+Every request is a paraphrase of one cached entry, so a working tier serves
+100 % semantic hits. Sweeping arrival rate at two index sizes:
 
-This is also why every cache table here carries a bypass column. A latency
-measured while the cache was bypassing is not a measurement of that tier.
+| rate | index rows | p50 | gateway overhead p50 | semantic hits | cache bypassed |
+|---|---|---|---|---|---|
+| 25/s | 1 | 29.4 ms | 4.5 ms | 100 % | 0 % |
+| 50/s | 2 | 26.3 ms | 2.3 ms | 100 % | 0 % |
+| 100/s | 2 | 24.8 ms | 1.7 ms | 100 % | 0 % |
+| 200/s | 2 | **23.8 ms** | 1.3 ms | **100 %** | **0 %** |
+| 50/s | **4,106** | 376.2 ms | 227.5 ms | 30 % | **70 %** |
+| 200/s | **4,623** | 668.0 ms | 473.2 ms | 3 % | **97 %** |
+
+Against a near-empty index the tier is fine at every rate tested — 200 req/s
+at 23.8 ms with a 100 % hit rate, *faster* than the same scenario at 25 req/s
+(that difference is Postgres warming, not load). Against roughly four
+thousand rows it is unusable at 50 req/s. Arrival rate was never the
+constraint.
+
+#### Why: the HNSW index is never used
+
+Four thousand rows is a tiny index, so that result deserved an explanation
+rather than a shrug. `EXPLAIN ANALYZE` on the gateway's own lookup, against
+the 4,623-row table (all rows sharing one `key_id`, so the filter matches
+everything):
+
+| query | plan chosen | time |
+|---|---|---|
+| vector search, no filters | Seq Scan | 28.2 ms |
+| vector search, no filters, `enable_seqscan=off` | **HNSW Index Scan** | **2.0 ms** |
+| the gateway's real query (with `key_id`, `model`, `expires_at` filters) | Seq Scan → Sort | 29.9 ms |
+| the same, `enable_seqscan=off` | `expires_at` btree → Sort | 29.9 ms |
+
+At this table size Postgres costs a sequential scan *below* the HNSW index
+scan, and computes 4,623 cosine distances over 1536 dimensions on every
+lookup. The index it declines to use answers the same question **14× faster**.
+With the real WHERE clause it cannot be coaxed into the vector index at all:
+it prefers the `expires_at` btree and a sort.
+
+So the ceiling is a **query-planning problem, not a vector-search problem**.
+The HNSW index exists, is valid and is fast; the query shape never reaches it.
+[#28](docs/DECISIONS.md) flagged filtered ANN as the risk in this design —
+this is that risk, measured. Fixing it is the first item under
+[what I would do differently](#what-i-would-do-differently-at-scale), and it
+is a change to the lookup, not to the gateway's architecture.
+
+What the tier *does* demonstrate, meanwhile: when the index scan is cheap,
+a semantic hit costs about 24 ms of which 1.3 ms is gateway overhead, and it
+replaces an upstream call entirely.
+
+**The bypass behaviour is the design working.** The cache may never fail a
+request ([#26](docs/DECISIONS.md)), so when lookups exceed
+`cache.lookup_timeout` it stops answering and lets every request through to
+the provider — correct, and useless. That is the right failure mode at the
+wrong operating point, which is why the bypass column sits next to every
+latency here: a number measured while the cache was giving up is not a
+measurement of that tier.
 
 ### Failover (100 req/s)
 
@@ -348,21 +393,31 @@ sustains on the same machine. So this is a lower bound — 4337 req/s on two
 cores — and pushing further would mostly measure the mock, not the gateway.
 Claiming a saturation point here would be an invention.
 
-### Cache hit rate under a Zipf workload
+### Cache hit rate under a Zipf workload — not measurable yet
 
-A mix of verbatim repeats, near-duplicate paraphrases and one-offs over a
-1000-prompt corpus (`s = 1.1`): 20 % unique, 20 % paraphrase, 60 % repeat.
-Expected hit rate 80 %; measured 49–57 %.
+The intended measurement: a mix of verbatim repeats, near-duplicate
+paraphrases and one-offs over a 1000-prompt corpus (`s = 1.1`) — 20 % unique,
+20 % paraphrase, 60 % repeat — giving an expected hit rate of 80 %, to be
+compared against what the gateway actually serves.
 
-The gap is not a cache defect — it is the ceiling above. This scenario ran at
-200 req/s, where 46 % of requests were bypassed because the semantic lookup
-timed out. Run below the ceiling and the tier serves everything it should.
+**It cannot be measured on this hardware, and the reason is the defect above.**
+At 200 req/s the run bypassed 85 % of its lookups, dropped 5,419 cache writes
+because the writer could not keep up with the database, and therefore recorded
+a **0 % hit rate** — not because the cache logic is wrong, but because nothing
+ever got stored and nothing could be looked up in time. A Zipf workload writes
+as it goes, so it pushes its own index past the point where the sequential-scan
+lookup fits inside `cache.lookup_timeout`, and then degrades itself.
 
-Worth stating plainly: **a cache hit rate is a property of the workload, not
-of the system.** A different mix of repeats and one-offs moves it anywhere
+Publishing "0 %" as a hit rate would be as misleading as publishing the
+49–57 % an earlier, uncontrolled run produced. The honest statement is that
+this measurement is **blocked on fixing the ANN lookup**, and that is recorded
+rather than dressed up.
+
+Worth stating regardless: **a cache hit rate is a property of the workload,
+not of the system.** A different mix of repeats and one-offs moves it anywhere
 between 0 and ~1 without a line of gateway code changing. The value of the
-measurement is that it matches what the generator's own distribution
-predicts, not the percentage itself.
+comparison is agreement with the generator's own distribution, never the
+percentage on its own.
 
 ### Caveats
 
@@ -373,8 +428,13 @@ predicts, not the percentage itself.
   millisecond, is the honest way to read every table here.
 * **One machine.** Client, gateway, mock and database share a laptop, pinned
   to separate physical cores. A real deployment does not put Postgres on one
-  core next to the gateway, and the cache ceiling above is a direct
-  consequence of that choice.
+  core next to the gateway. That said, the cache ceiling above is *not* only
+  a consequence of that: a lookup taking 28 ms to scan 4,623 rows would be
+  slow on any hardware, and the same query using the index takes 2 ms.
+* **The cache scenarios were run from a wiped database in a fixed order**, and
+  each records the `cache_entries` row count it started from. Cache numbers
+  taken without that control are not reproducible, which is how the ceiling
+  was found in the first place.
 * **Postgres is the binding constraint on every cache-enabled path**, and the
   synchronous usage write is the largest single component of gateway
   overhead. Both are deliberate designs ([#9](docs/DECISIONS.md)), both are
@@ -384,6 +444,8 @@ predicts, not the percentage itself.
   `git_dirty: true` and cite the preceding commit. The code that produced
   them is what is in the repository now.
 * **No saturation point**, as above.
+* **The Zipf hit-rate scenario is blocked**, not merely unflattering: it
+  cannot produce a meaningful number until the ANN lookup uses its index.
 * Run to reproduce: `./scripts/bench.sh` (about 95 minutes), or
   `./scripts/bench.sh --smoke` for a 3-second-per-scenario shape check.
 
@@ -467,12 +529,19 @@ recorded alternative.
 * **Time-partition `usage_events`.** It is an append-only time series that
   grows forever; monthly partitions make retention a `DROP TABLE` instead of
   a `DELETE` that fights the vacuum.
-* **Rethink filtered ANN.** Every semantic lookup filters by key before
-  searching, which is exactly the pattern HNSW handles worst — hence the
-  iterative-scan bounds. At scale: partition the vector table by key, or move
-  vectors to a dedicated store where the tenant filter is a namespace rather
-  than a predicate. The measured ceiling above is what that decision should
-  be made against.
+* **Fix the semantic lookup so it uses its index — first, before anything
+  else here.** The benchmarks above show the gateway's lookup taking 28 ms to
+  sequentially scan 4,623 rows while the HNSW index answers in 2 ms, and never
+  reaching that index once the per-key filters are present. The likely shape
+  of the fix is to separate the two concerns the current single statement
+  conflates: an index-ordered nearest-neighbour search that the planner will
+  actually use, with the tenant and freshness predicates applied to its
+  results, rather than one statement where the btree on `expires_at` looks
+  cheaper than the vector index. Beyond that, at real scale: partition the
+  vector table by key so the tenant filter becomes a partition rather than a
+  predicate, or move vectors to a store where a tenant is a namespace. This is
+  a bounded change to one query, and until it is made the semantic tier's
+  measured capacity is a few thousand entries, which is not a useful product.
 * **OpenTelemetry tracing.** Request IDs thread through the logs already;
   spans across gateway → provider → database would turn "the p99 is 40 ms"
   into "the p99 is 40 ms and here is which hop owns it".

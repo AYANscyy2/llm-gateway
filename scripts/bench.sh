@@ -151,8 +151,11 @@ done
 # scan under cache.lookup_timeout, and past some rate the timeout fires and
 # the cache bypasses instead of answering. Sweeping the arrival rate is what
 # locates that point; a single rate only says "it worked" or "it didn't".
+# SEMANTIC_SUFFIX distinguishes two sweeps of the same rates at different
+# index sizes: the tier's latency depends on how many vectors the key's
+# entries table already holds, so rate alone does not identify a measurement.
 for r in ${SEMANTIC_RATES:-25 50 100}; do
-  run_scenario cache-semantic-hit "-r$r" -rate "$r"
+  run_scenario cache-semantic-hit "-r$r${SEMANTIC_SUFFIX:-}" -rate "$r"
 done
 
 # Throughput sweep: rising worker counts until p99 degrades or errors appear.

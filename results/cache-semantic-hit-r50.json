@@ -1,9 +1,9 @@
 {
   "scenario": "cache-semantic-hit",
   "description": "Every request is a paraphrase: embedding call plus an HNSW lookup",
-  "started_at": "2026-09-24T14:50:39.088217306+05:30",
+  "started_at": "2026-09-27T23:01:01.872272012+05:30",
   "env": {
-    "git_sha": "e72a50e56c18b256de458956729e6159687fe59d",
+    "git_sha": "08ad24fd336e6a4755911027f36285471e88839d",
     "git_dirty": true,
     "go_version": "go1.26.4-X:nodwarf5",
     "os": "linux",
@@ -39,8 +39,8 @@
   "runs": [
     {
       "index": 1,
-      "measure_start": "2026-09-24T14:50:49.371048892+05:30",
-      "measure_end": "2026-09-24T14:51:49.371048892+05:30",
+      "measure_start": "2026-09-27T23:01:12.179791845+05:30",
+      "measure_end": "2026-09-27T23:02:12.179791845+05:30",
       "requests": 3000,
       "errors": 0,
       "inflight_overflow": 0,
@@ -49,45 +49,42 @@
         "200": 3000
       },
       "cache_results": {
-        "bypass": 2096,
-        "semantic-hit": 904
+        "semantic-hit": 3000
       },
       "providers": {
-        "cache": 904,
-        "openai-mock": 2096
+        "cache": 3000
       },
       "attempts": {
-        "0": 904,
-        "1": 2096
+        "0": 3000
       },
-      "cache_hit_rate": 0.30133333333333334,
+      "cache_hit_rate": 1,
       "cache_hit_rate_expected": 1,
       "latency": {
         "count": 3000,
-        "min_us": 238459,
-        "p50_us": 374054,
-        "p90_us": 478521,
-        "p95_us": 491569,
-        "p99_us": 504370,
-        "max_us": 520498,
-        "mean_us": 374298.922
+        "min_us": 22178,
+        "p50_us": 26324,
+        "p90_us": 27121,
+        "p95_us": 27411,
+        "p99_us": 28106,
+        "max_us": 32511,
+        "mean_us": 26091.710666666666
       },
       "scheduling_lag": {
         "count": 3000,
-        "min_us": 43,
-        "p50_us": 61,
-        "p90_us": 68,
-        "p95_us": 71,
-        "p99_us": 84,
-        "max_us": 178,
-        "mean_us": 62.05866666666667
+        "min_us": 42,
+        "p50_us": 142,
+        "p90_us": 171,
+        "p95_us": 182,
+        "p99_us": 224,
+        "max_us": 921,
+        "mean_us": 136.90033333333332
       },
       "valid": true
     },
     {
       "index": 2,
-      "measure_start": "2026-09-24T14:51:59.940399863+05:30",
-      "measure_end": "2026-09-24T14:52:59.940399863+05:30",
+      "measure_start": "2026-09-27T23:02:22.458457864+05:30",
+      "measure_end": "2026-09-27T23:03:22.458457864+05:30",
       "requests": 3000,
       "errors": 0,
       "inflight_overflow": 0,
@@ -96,45 +93,42 @@
         "200": 3000
       },
       "cache_results": {
-        "bypass": 2101,
-        "semantic-hit": 899
+        "semantic-hit": 3000
       },
       "providers": {
-        "cache": 899,
-        "openai-mock": 2101
+        "cache": 3000
       },
       "attempts": {
-        "0": 899,
-        "1": 2101
+        "0": 3000
       },
-      "cache_hit_rate": 0.2996666666666667,
+      "cache_hit_rate": 1,
       "cache_hit_rate_expected": 1,
       "latency": {
         "count": 3000,
-        "min_us": 243494,
-        "p50_us": 374622,
-        "p90_us": 480278,
-        "p95_us": 492723,
-        "p99_us": 506260,
-        "max_us": 534170,
-        "mean_us": 375872.471
+        "min_us": 22325,
+        "p50_us": 26259,
+        "p90_us": 28321,
+        "p95_us": 29095,
+        "p99_us": 30834,
+        "max_us": 43677,
+        "mean_us": 26233.622
       },
       "scheduling_lag": {
         "count": 3000,
-        "min_us": 44,
-        "p50_us": 59,
-        "p90_us": 65,
-        "p95_us": 69,
-        "p99_us": 85,
-        "max_us": 229,
-        "mean_us": 59.995
+        "min_us": 45,
+        "p50_us": 134,
+        "p90_us": 189,
+        "p95_us": 205,
+        "p99_us": 261,
+        "max_us": 2870,
+        "mean_us": 135.716
       },
       "valid": true
     },
     {
       "index": 3,
-      "measure_start": "2026-09-24T14:53:10.487844597+05:30",
-      "measure_end": "2026-09-24T14:54:10.487844597+05:30",
+      "measure_start": "2026-09-27T23:03:32.70085475+05:30",
+      "measure_end": "2026-09-27T23:04:32.70085475+05:30",
       "requests": 3000,
       "errors": 0,
       "inflight_overflow": 0,
@@ -143,38 +137,35 @@
         "200": 3000
       },
       "cache_results": {
-        "bypass": 2099,
-        "semantic-hit": 901
+        "semantic-hit": 3000
       },
       "providers": {
-        "cache": 901,
-        "openai-mock": 2099
+        "cache": 3000
       },
       "attempts": {
-        "0": 901,
-        "1": 2099
+        "0": 3000
       },
-      "cache_hit_rate": 0.30033333333333334,
+      "cache_hit_rate": 1,
       "cache_hit_rate_expected": 1,
       "latency": {
         "count": 3000,
-        "min_us": 239724,
-        "p50_us": 374412,
-        "p90_us": 478664,
-        "p95_us": 492754,
-        "p99_us": 505284,
-        "max_us": 521815,
-        "mean_us": 375338.8576666667
+        "min_us": 21845,
+        "p50_us": 26137,
+        "p90_us": 27476,
+        "p95_us": 28117,
+        "p99_us": 30171,
+        "max_us": 36435,
+        "mean_us": 26056.653
       },
       "scheduling_lag": {
         "count": 3000,
-        "min_us": 43,
-        "p50_us": 61,
-        "p90_us": 68,
-        "p95_us": 72,
-        "p99_us": 86,
-        "max_us": 185,
-        "mean_us": 61.61533333333333
+        "min_us": 39,
+        "p50_us": 137,
+        "p90_us": 179,
+        "p95_us": 193,
+        "p99_us": 278,
+        "max_us": 1391,
+        "mean_us": 136.27833333333334
       },
       "valid": true
     }
@@ -182,114 +173,114 @@
   "latency": {
     "median": {
       "count": 3000,
-      "min_us": 239724,
-      "p50_us": 374412,
-      "p90_us": 478664,
-      "p95_us": 492723,
-      "p99_us": 505284,
-      "max_us": 521815,
-      "mean_us": 375338.8576666667
+      "min_us": 22178,
+      "p50_us": 26259,
+      "p90_us": 27476,
+      "p95_us": 28117,
+      "p99_us": 30171,
+      "max_us": 36435,
+      "mean_us": 26091.710666666666
     },
     "min": {
       "count": 3000,
-      "min_us": 238459,
-      "p50_us": 374054,
-      "p90_us": 478521,
-      "p95_us": 491569,
-      "p99_us": 504370,
-      "max_us": 520498,
-      "mean_us": 374298.922
+      "min_us": 21845,
+      "p50_us": 26137,
+      "p90_us": 27121,
+      "p95_us": 27411,
+      "p99_us": 28106,
+      "max_us": 32511,
+      "mean_us": 26056.653
     },
     "max": {
       "count": 3000,
-      "min_us": 243494,
-      "p50_us": 374622,
-      "p90_us": 480278,
-      "p95_us": 492754,
-      "p99_us": 506260,
-      "max_us": 534170,
-      "mean_us": 375872.471
+      "min_us": 22325,
+      "p50_us": 26324,
+      "p90_us": 28321,
+      "p95_us": 29095,
+      "p99_us": 30834,
+      "max_us": 43677,
+      "mean_us": 26233.622
     },
     "runs": 3
   },
   "scheduling_lag": {
     "median": {
       "count": 3000,
-      "min_us": 43,
-      "p50_us": 61,
-      "p90_us": 68,
-      "p95_us": 71,
-      "p99_us": 85,
-      "max_us": 185,
-      "mean_us": 61.61533333333333
+      "min_us": 42,
+      "p50_us": 137,
+      "p90_us": 179,
+      "p95_us": 193,
+      "p99_us": 261,
+      "max_us": 1391,
+      "mean_us": 136.27833333333334
     },
     "min": {
       "count": 3000,
-      "min_us": 43,
-      "p50_us": 59,
-      "p90_us": 65,
-      "p95_us": 69,
-      "p99_us": 84,
-      "max_us": 178,
-      "mean_us": 59.995
+      "min_us": 39,
+      "p50_us": 134,
+      "p90_us": 171,
+      "p95_us": 182,
+      "p99_us": 224,
+      "max_us": 921,
+      "mean_us": 135.716
     },
     "max": {
       "count": 3000,
-      "min_us": 44,
-      "p50_us": 61,
-      "p90_us": 68,
-      "p95_us": 72,
-      "p99_us": 86,
-      "max_us": 229,
-      "mean_us": 62.05866666666667
+      "min_us": 45,
+      "p50_us": 142,
+      "p90_us": 189,
+      "p95_us": 205,
+      "p99_us": 278,
+      "max_us": 2870,
+      "mean_us": 136.90033333333332
     },
     "runs": 3
   },
   "internal": {
     "source": "results/logs/cache-semantic-hit-r50.log",
-    "requests": 8977,
+    "requests": 9000,
     "overhead": {
-      "count": 8977,
-      "min_us": 200539,
-      "p50_us": 224262,
-      "p90_us": 251082,
-      "p95_us": 254428,
-      "p99_us": 274929,
-      "max_us": 485568,
-      "mean_us": 231154.97148267797
+      "count": 9000,
+      "min_us": 837,
+      "p50_us": 2342,
+      "p90_us": 3098,
+      "p95_us": 3579,
+      "p99_us": 4832,
+      "max_us": 12461,
+      "mean_us": 2382.0577777777776
     },
     "upstream": {
-      "count": 8977,
-      "min_us": 20544,
-      "p50_us": 47116,
-      "p90_us": 48587,
-      "p95_us": 49141,
-      "p99_us": 50342,
-      "max_us": 54079,
-      "mean_us": 39771.58616464298
+      "count": 9000,
+      "min_us": 20553,
+      "p50_us": 22536,
+      "p90_us": 23212,
+      "p95_us": 23475,
+      "p99_us": 24127,
+      "max_us": 28607,
+      "mean_us": 22479.71788888889
     },
     "total": {
-      "count": 8977,
-      "min_us": 235522,
-      "p50_us": 269805,
-      "p90_us": 277615,
-      "p95_us": 281243,
-      "p99_us": 297038,
-      "max_us": 520340,
-      "mean_us": 270927.06149047567
+      "count": 9000,
+      "min_us": 21465,
+      "p50_us": 24961,
+      "p90_us": 26094,
+      "p95_us": 26646,
+      "p99_us": 28260,
+      "max_us": 41069,
+      "mean_us": 24862.264888888887
     },
     "usage_write": {
-      "count": 8977,
-      "min_us": 350,
-      "p50_us": 13605,
-      "p90_us": 97091,
-      "p95_us": 100330,
-      "p99_us": 104586,
-      "max_us": 166699,
-      "mean_us": 36589.30422190041
+      "count": 9000,
+      "min_us": 377,
+      "p50_us": 817,
+      "p90_us": 1119,
+      "p95_us": 1312,
+      "p99_us": 2120,
+      "max_us": 8095,
+      "mean_us": 865.9495555555555
     },
     "backoff": {
-      "count": 8977,
+      "count": 9000,
       "min_us": 0,
       "p50_us": 0,
       "p90_us": 0,
@@ -299,18 +290,19 @@
       "mean_us": 0
     },
     "embed": {
-      "count": 8961,
-      "min_us": 20494,
-      "p50_us": 21509,
-      "p90_us": 22723,
-      "p95_us": 23248,
-      "p99_us": 24435,
-      "max_us": 28328,
-      "mean_us": 21691.960049101664
+      "count": 9000,
+      "min_us": 20553,
+      "p50_us": 22536,
+      "p90_us": 23212,
+      "p95_us": 23475,
+      "p99_us": 24127,
+      "max_us": 28607,
+      "mean_us": 22479.71788888889
     }
   },
   "valid": true,
   "labels": {
+    "cache_rows_before": "2",
     "gateway_cpus": "0,1,2,3",
     "gateway_gomaxprocs": "4",
     "loadgen_cpus": "10,11,9",

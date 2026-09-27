@@ -9,3 +9,5 @@
 /results/loadgen.bin
 /results/*.pprof
 /loadgen
+/results/.protocol.log
+/results/.protocol-done
