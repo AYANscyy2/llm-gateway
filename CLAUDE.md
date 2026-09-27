@@ -200,3 +200,17 @@ counts as upstream, Postgres as overhead). pprof/expvar on
 defaults; `config.bench.yaml` + `docker-compose.bench.yml` pin whole
 physical cores; `scripts/bench.sh` → `results/*.json` → `RESULTS.md`.
 benchstat skipped. Details: DECISIONS #31–#33.
+
+### Phase 7a-ii + 7b (2026-09-27)
+Benchmarks run and committed (`results/*.json` → `RESULTS.md`); README with
+Mermaid architecture, per-feature design summaries linking DECISIONS,
+methodology-first benchmark tables, honest limitations, at-scale section,
+and the fresh-clone definition-of-done transcript. Measurement fixes forced
+by the runs: per-repetition validity excluded from medians; prompts
+namespaced per repetition (repeats were replaying each other's cache);
+`cache_entries` row count recorded and rendered beside every cache number.
+Findings: added latency 1.4ms p50 external / 973µs paired internal, mostly
+the synchronous usage write; no saturation point found (4337 req/s vs the
+mock's 4837); semantic lookup never reaches its HNSW index (seq scan 28ms vs
+index 2ms), so that tier's capacity is a few thousand rows and the Zipf
+hit-rate scenario is blocked. Details: DECISIONS #34–#35.
