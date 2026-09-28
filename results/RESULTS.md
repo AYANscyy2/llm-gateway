@@ -70,10 +70,10 @@ overhead; `backoff` is time the gateway chose to spend asleep and is not.
 | cache-miss | 17997 | 185.1ms | 267.2ms | 387.6ms | 506.3ms | 47.1ms | 77.0ms | 0µs |
 | cache-semantic-hit-r100 | 18000 | 1.7ms | 3.2ms | 4.5ms | 11.5ms | 22.1ms | 664µs | 0µs |
 | cache-semantic-hit-r200 | 36000 | 1.3ms | 2.5ms | 3.9ms | 15.6ms | 21.7ms | 555µs | 0µs |
-| cache-semantic-hit-r200-big | 35915 | 473.2ms | 503.5ms | 513.5ms | 566.7ms | 47.1ms | 123.3ms | 0µs |
+| cache-semantic-hit-r200-big | 35937 | 241.6ms | 277.8ms | 298.0ms | 508.6ms | 47.0ms | 28.9ms | 0µs |
 | cache-semantic-hit-r25 | 4502 | 4.5ms | 6.3ms | 7.1ms | 10.1ms | 23.3ms | 2.3ms | 0µs |
 | cache-semantic-hit-r50 | 9000 | 2.3ms | 3.6ms | 4.8ms | 12.5ms | 22.5ms | 817µs | 0µs |
-| cache-semantic-hit-r50-big | 9006 | 227.5ms | 265.1ms | 321.3ms | 523.2ms | 47.0ms | 16.3ms | 0µs |
+| cache-semantic-hit-r50-big | 9005 | 122.8ms | 261.8ms | 313.6ms | 432.7ms | 21.7ms | 12.0ms | 0µs |
 | failover-503 | 17998 | 1.5ms | 2.6ms | 3.2ms | 11.2ms | 27.2ms | 1.2ms | 101.3ms |
 | gw-json | 36000 | 973µs | 1.2ms | 1.7ms | 10.9ms | 25.7ms | 879µs | 0µs |
 | gw-stream | 18000 | 2.6ms | 3.4ms | 4.4ms | 11.6ms | 379.6ms | 749µs | 0µs |
@@ -110,11 +110,11 @@ a different measurement.
 | rate | index rows | p50 | p95 | p99 | gateway overhead p50 | semantic hits | cache bypassed |
 |---|---|---|---|---|---|---|---|
 | 25/s | 1 | 29.4ms | 31.9ms | 32.7ms | 4.5ms | 100% | 0% |
+| 50/s | 3694 | 198.8ms | 355.7ms | 399.5ms | 122.8ms | 95% | 5% |
 | 50/s | 2 | 26.3ms | 28.1ms | 30.2ms | 2.3ms | 100% | 0% |
-| 50/s | 4106 | 376.2ms | 494.2ms | 506.9ms | 227.5ms | 30% | 70% |
 | 100/s | 2 | 24.8ms | 27.4ms | 28.7ms | 1.7ms | 100% | 0% |
-| 200/s | 4623 | 668.0ms | 756.7ms | 773.8ms | 473.2ms | 3% | 97% |
 | 200/s | 2 | 23.8ms | 25.3ms | 27.2ms | 1.3ms | 100% | 0% |
+| 200/s | 3694 | 379.2ms | 501.5ms | 534.9ms | 241.6ms | 43% | 57% |
 
 ## Rate limiter
 
@@ -188,7 +188,7 @@ Scheduling lag is actual send time minus intended send time.
 | cache-miss | 55µs | 83µs | 18000 |
 | cache-semantic-hit-r100 | 78µs | 188µs | 18000 |
 | cache-semantic-hit-r200 | 51µs | 140µs | 36000 |
-| cache-semantic-hit-r200-big | 44µs | 74µs | 36000 |
+| cache-semantic-hit-r200-big | 50µs | 79µs | 36000 |
 | cache-semantic-hit-r25 | 154µs | 267µs | 4500 |
 | cache-semantic-hit-r50 | 137µs | 261µs | 9000 |
 | cache-semantic-hit-r50-big | 62µs | 101µs | 9000 |

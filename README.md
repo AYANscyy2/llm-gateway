@@ -305,42 +305,68 @@ Every request is a paraphrase of one cached entry, so a working tier serves
 | 50/s | **4,106** | 376.2 ms | 227.5 ms | 30 % | **70 %** |
 | 200/s | **4,623** | 668.0 ms | 473.2 ms | 3 % | **97 %** |
 
+The two large-index rows are **before** migration 0005. After it, the same
+runs give 198.8 ms at 50/s and 379.2 ms at 200/s; see below.
+
 Against a near-empty index the tier is fine at every rate tested — 200 req/s
 at 23.8 ms with a 100 % hit rate, *faster* than the same scenario at 25 req/s
 (that difference is Postgres warming, not load). Against roughly four
 thousand rows it is unusable at 50 req/s. Arrival rate was never the
 constraint.
 
-#### Why: the HNSW index is never used
+#### Why: row width, not the query shape
 
 Four thousand rows is a tiny index, so that result deserved an explanation
-rather than a shrug. `EXPLAIN ANALYZE` on the gateway's own lookup, against
-the 4,623-row table (all rows sharing one `key_id`, so the filter matches
-everything):
+rather than a shrug. Phase 8 chased it down, and the first answer was wrong.
 
-| query | plan chosen | time |
-|---|---|---|
-| vector search, no filters | Seq Scan | 28.2 ms |
-| vector search, no filters, `enable_seqscan=off` | **HNSW Index Scan** | **2.0 ms** |
-| the gateway's real query (with `key_id`, `model`, `expires_at` filters) | Seq Scan → Sort | 29.9 ms |
-| the same, `enable_seqscan=off` | `expires_at` btree → Sort | 29.9 ms |
+`ORDER BY embedding <=> $1 LIMIT 1` applies the LIMIT *above* the scan, and
+that limit never reaches the index path's cost estimate: Postgres prices the
+vector index as if it will return **every row the WHERE clause matches**, and
+prices that imagined work as heap fetches. So the width of the row decides
+whether the index is used — while the sequential scan's real cost, detoasting
+N vectors and computing N 1536-dimension distances, is costed at almost
+nothing, because neither detoasting nor the distance operator is charged
+honestly.
 
-At this table size Postgres costs a sequential scan *below* the HNSW index
-scan, and computes 4,623 cosine distances over 1536 dimensions on every
-lookup. The index it declines to use answers the same question **14× faster**.
-With the real WHERE clause it cannot be coaxed into the vector index at all:
-it prefers the `expires_at` btree and a sort.
+Isolated on the benchmark's own table — 3,748 entries, one `key_id`,
+*identical vectors and an identical HNSW index in both arms*, the only
+difference being where the response JSON lives:
 
-So the ceiling is a **query-planning problem, not a vector-search problem**.
-The HNSW index exists, is valid and is fast; the query shape never reaches it.
-[#28](docs/DECISIONS.md) flagged filtered ANN as the risk in this design —
-this is that risk, measured. Fixing it is the first item under
-[what I would do differently](#what-i-would-do-differently-at-scale), and it
-is a change to the lookup, not to the gateway's architecture.
+| `cache_entries` | heap | plan chosen | time |
+|---|---|---|---|
+| with `response`/`usage` | 572 pages | Seq Scan | 26.9 ms |
+| payload in a side table | 125 pages | **HNSW Index Scan** | **1.5 ms** |
 
-What the tier *does* demonstrate, meanwhile: when the index scan is cheap,
-a semantic hit costs about 24 ms of which 1.3 ms is gateway overhead, and it
-replaces an upstream call entirely.
+Five other fixes were measured and none of them moves the decision, because
+none changes the estimated row count on the index path: `REINDEX` (the index
+is not bloated — a fresh build is the same size to the byte),
+`cosine_distance COST 100`, `hnsw.iterative_scan = off`, rewriting the query
+as a CTE or subquery with an inner `LIMIT`, and `SET STORAGE EXTERNAL`.
+
+**The fix** ([migration 0005](internal/store/migrations/0005_cache_payload_split.sql),
+[#41](docs/DECISIONS.md)) moves `response` and `usage` into a `cache_payloads`
+side table. The ordering scan touches only the narrow table; the winning row's
+payload is one primary-key lookup. The vector query itself is unchanged.
+Measured end to end on the same stack, same scenario, same rates, ~3,700
+entries both times:
+
+| rate | before | after | internal overhead | the lookup itself |
+|---|---|---|---|---|
+| 50/s | 376.7 ms | **198.8 ms** | 227.5 → 122.8 ms | 26.9 → **1.9 ms** |
+| 200/s | 704.2 ms | **379.2 ms** | 486.5 → 241.6 ms | planner now picks HNSW |
+
+Writes cost about 2 % more (`cache-miss` 335.2 → 342.5 ms p50), since each
+write now inserts two rows. That is paid on misses only.
+
+**This is not the whole ceiling, and the earlier version of this section
+claimed it was.** 122.8 ms of internal time against a 1.9 ms lookup does not
+add up: at 200/s the tier serves 23.8 ms against a two-row table and 379.2 ms
+against 3,694 rows, and the isolated lookup difference comes nowhere near
+explaining that gap. Something still scales with index size under concurrency
+— most likely HNSW scan CPU on the single physical core this stack pins
+Postgres to, and the four Postgres round trips each request makes (exact
+lookup, semantic lookup, `hit_count` UPDATE, synchronous usage INSERT). That
+is open, and it is recorded as open rather than folded into the fix above.
 
 **The bypass behaviour is the design working.** The cache may never fail a
 request ([#26](docs/DECISIONS.md)), so when lookups exceed
@@ -402,18 +428,20 @@ paraphrases and one-offs over a 1000-prompt corpus (`s = 1.1`) — 20 % unique,
 20 % paraphrase, 60 % repeat — giving an expected hit rate of 80 %, to be
 compared against what the gateway actually serves.
 
-**It cannot be measured on this hardware, and the reason is the defect above.**
-At 200 req/s the run bypassed 85 % of its lookups, dropped 5,419 cache writes
+**It was not measurable on this hardware when these numbers were taken.** At
+200 req/s the run bypassed 85 % of its lookups, dropped 5,419 cache writes
 because the writer could not keep up with the database, and therefore recorded
 a **0 % hit rate** — not because the cache logic is wrong, but because nothing
 ever got stored and nothing could be looked up in time. A Zipf workload writes
-as it goes, so it pushes its own index past the point where the sequential-scan
-lookup fits inside `cache.lookup_timeout`, and then degrades itself.
+as it goes, so it pushed its own index past the point where the lookup fitted
+inside `cache.lookup_timeout`, and then degraded itself.
 
 Publishing "0 %" as a hit rate would be as misleading as publishing the
-49–57 % an earlier, uncontrolled run produced. The honest statement is that
-this measurement is **blocked on fixing the ANN lookup**, and that is recorded
-rather than dressed up.
+49–57 % an earlier, uncontrolled run produced, so it is not published.
+Migration 0005 removes the plan defect that caused most of those bypasses,
+but this scenario **has not been re-run since**, and the second bottleneck
+above is still there — so the honest statement remains that this number is
+not yet measured, rather than that it is blocked.
 
 Worth stating regardless: **a cache hit rate is a property of the workload,
 not of the system.** A different mix of repeats and one-offs moves it anywhere
@@ -432,7 +460,8 @@ percentage on its own.
   to separate physical cores. A real deployment does not put Postgres on one
   core next to the gateway. That said, the cache ceiling above is *not* only
   a consequence of that: a lookup taking 28 ms to scan 4,623 rows would be
-  slow on any hardware, and the same query using the index takes 2 ms.
+  slow on any hardware, and the same query using the index takes 2 ms. The
+  scan is fixed (#41); the residual ceiling may well be this topology.
 * **The cache scenarios were run from a wiped database in a fixed order**, and
   each records the `cache_entries` row count it started from. Cache numbers
   taken without that control are not reproducible, which is how the ceiling
@@ -446,8 +475,9 @@ percentage on its own.
   `git_dirty: true` and cite the preceding commit. The code that produced
   them is what is in the repository now.
 * **No saturation point**, as above.
-* **The Zipf hit-rate scenario is blocked**, not merely unflattering: it
-  cannot produce a meaningful number until the ANN lookup uses its index.
+* **The Zipf hit-rate scenario has not been re-measured** since migration
+  0005 fixed the lookup plan; the 0 % above is from before the fix and is
+  reported, not published as a hit rate.
 * Run to reproduce: `./scripts/bench.sh` (about 95 minutes), or
   `./scripts/bench.sh --smoke` for a 3-second-per-scenario shape check.
 
@@ -543,6 +573,10 @@ recorded alternative.
   per model.
 * **No request coalescing.** Ten identical concurrent misses make ten
   upstream calls.
+* **The semantic tier still slows down as its index grows**, though far less
+  than before migration 0005 fixed the query plan. The remaining cause is
+  unidentified and is the first thing listed under
+  [what I would do differently](#what-i-would-do-differently-at-scale).
 * **The admin surface is thin**: `/healthz` is the only public endpoint;
   expvar and pprof are on the optional `LLMGW_ADMIN_ADDR` listener, which
   compose binds to loopback. No metrics exporter, no tracing, and no
@@ -570,19 +604,18 @@ recorded alternative.
 * **Time-partition `usage_events`.** It is an append-only time series that
   grows forever; monthly partitions make retention a `DROP TABLE` instead of
   a `DELETE` that fights the vacuum.
-* **Fix the semantic lookup so it uses its index — first, before anything
-  else here.** The benchmarks above show the gateway's lookup taking 28 ms to
-  sequentially scan 4,623 rows while the HNSW index answers in 2 ms, and never
-  reaching that index once the per-key filters are present. The likely shape
-  of the fix is to separate the two concerns the current single statement
-  conflates: an index-ordered nearest-neighbour search that the planner will
-  actually use, with the tenant and freshness predicates applied to its
-  results, rather than one statement where the btree on `expires_at` looks
-  cheaper than the vector index. Beyond that, at real scale: partition the
-  vector table by key so the tenant filter becomes a partition rather than a
-  predicate, or move vectors to a store where a tenant is a namespace. This is
-  a bounded change to one query, and until it is made the semantic tier's
-  measured capacity is a few thousand entries, which is not a useful product.
+* **Find the semantic tier's remaining ceiling.** The plan defect is fixed
+  (migration 0005, [#41](docs/DECISIONS.md)): the lookup went from a 26.9 ms
+  sequential scan to a 1.9 ms HNSW index scan and the tier's p50 roughly
+  halved at both rates. But 122.8 ms of internal time against a 1.9 ms lookup
+  says something else scales with index size under concurrency, and that is
+  not yet identified. The two candidates worth instrumenting first are HNSW
+  scan CPU on the single core this stack gives Postgres, and the four
+  round trips every cached request makes — exact lookup, semantic lookup,
+  `hit_count` UPDATE, synchronous usage INSERT — of which the last two could
+  be batched or deferred. At real scale, beyond that: partition the vector
+  table by key so the tenant filter becomes a partition rather than a
+  predicate, or move vectors to a store where a tenant is a namespace.
 * **OpenTelemetry tracing.** Request IDs thread through the logs already;
   spans across gateway → provider → database would turn "the p99 is 40 ms"
   into "the p99 is 40 ms and here is which hop owns it".
@@ -691,6 +724,6 @@ cache policy; environment variables for everything operational
 (`LLMGW_ADDR`, `LLMGW_DATABASE_URL`, `LLMGW_DRAIN_TIMEOUT`,
 `LLMGW_WRITE_TIMEOUT`, `LLMGW_ADMIN_ADDR`, `LLMGW_BENCH_METRICS`).
 
-[`docs/DECISIONS.md`](docs/DECISIONS.md) is the design record: 40 entries,
+[`docs/DECISIONS.md`](docs/DECISIONS.md) is the design record: 41 entries,
 each with the context, the decision, the alternative that was rejected, and
 the consequences. It is the best place to start reading.

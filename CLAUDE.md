@@ -229,3 +229,17 @@ from a defer. Three fuzz targets (SSE reader, SSE write/read round trip,
 OpenAI decode), 30s each in CI. The round-trip target found a real bug:
 `sse.Writer.Send` corrupted any payload containing a newline; now encoded
 as multiple `data:` lines, `\r` rejected. Details: DECISIONS #37–#39.
+
+### Phase 8b (2026-09-28)
+`/debug/vars` moved off the public listener to `LLMGW_ADMIN_ADDR`
+(DECISIONS #40). DECISIONS #35 re-investigated: the sequential scan is
+real and replicates, but its recorded cause was wrong. The planner
+prices the `ORDER BY embedding <=> $1 LIMIT 1` path as if it returns
+every matching row, so *row width* decides the plan; `REINDEX`,
+`cosine_distance COST 100`, `iterative_scan=off`, CTE/subquery rewrites
+and `SET STORAGE EXTERNAL` all fail to move it. Migration 0005 moves
+`response`/`usage` to `cache_payloads` (rewrite forced in-migration,
+since `DROP COLUMN` leaves the bytes behind). Lookup 26.9ms → 1.9ms,
+tier p50 376.7 → 198.8ms at 50/s and 704.2 → 379.2ms at 200/s, writes
+~2% slower. A second bottleneck remains (122.8ms internal vs a 1.9ms
+lookup) and is recorded as open, not fixed. Details: DECISIONS #41.

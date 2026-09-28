@@ -1086,6 +1086,14 @@ contract is unchanged.
 
 ## 35. The semantic lookup never reaches its HNSW index (Phase 7b)
 
+> **Superseded in part by #41 (Phase 8).** The observation below is
+> correct and reproduces exactly. The diagnosis is not: the index is not
+> declined because of the filters or the query shape, but because the
+> planner prices the index path as if it returns every matching row, so
+> the *width of the row* decides the plan. #41 has the isolation and the
+> fix. The "capacity is a few thousand rows" conclusion no longer holds;
+> the remaining ceiling has a different cause, also recorded in #41.
+
 **Context.** #28 built the semantic tier as one statement: filter by key,
 model, params hash, embedding model and freshness, order by cosine distance,
 limit 1, with `hnsw.iterative_scan` set so a key's entry buried under other
@@ -1367,3 +1375,95 @@ a future re-mount fails the build. `TestAuthRequired` pins the same for
 running the gateway outside compose without `LLMGW_ADMIN_ADDR` set now has
 no expvar endpoint at all; that is the intended default, and the README
 says so.
+
+## 41. The vector table must be narrow; row width decides the plan (Phase 8)
+
+**Context.** #35 recorded that the semantic lookup degrades to a ~28 ms
+sequential scan at roughly four thousand rows, and concluded that the
+query shape never reaches the HNSW index — that filtered ANN was the
+risk #28 predicted, arriving. The README published that as the tier's
+ceiling and marked the Zipf hit-rate scenario blocked behind it. Phase 8
+set out to fix the lookup and had to establish the cause first.
+
+**What reproduces, and what does not.** The benchmark replicates within
+1.5 % (`cache-miss` p50 330.3 ms committed vs 335.2 ms re-run), and the
+big-index semantic runs replicate almost exactly (376.2 → 376.7 ms at
+50/s; 668.0 → 704.2 ms at 200/s). The sequential scan is real: on the
+live bench table the gateway's own query plans as a Seq Scan at 26.9 ms.
+
+What does *not* hold up is the explanation. The index is chosen happily
+under every condition #35 names — all rows under one `key_id`, clustered
+near-duplicate geometry, stale statistics, iterative scan on or off —
+provided one thing is true: the rows are narrow. Five candidate fixes
+were measured and all failed: `REINDEX` (the index is not bloated; a
+fresh build is byte-for-byte the same size), raising
+`cosine_distance` to `COST 100`, `hnsw.iterative_scan = off`, rewriting
+the query as a CTE or subquery with an inner `LIMIT`, and forcing the
+payload out of line with `SET STORAGE EXTERNAL`.
+
+**The mechanism.** `ORDER BY embedding <=> $1 LIMIT 1` applies the LIMIT
+*above* the scan, and the limit never reaches the index path's cost
+estimate: the planner prices that path as if it returns every row the
+WHERE clause matches, and the price of that imagined work is heap
+fetches. Wider rows therefore make the vector index look more expensive,
+while the sequential scan's real cost — detoasting N vectors and
+computing N 1536-dimension distances — is costed at almost nothing,
+because Postgres charges neither detoasting nor the true expense of the
+distance operator. Isolated on the benchmark's own table, identical
+vectors and an identical index in both arms:
+
+| table | heap | plan | time |
+|---|---|---|---|
+| `response`/`usage` in `cache_entries` | 572 pages | Seq Scan | 26.9 ms |
+| payload moved to a side table | 125 pages | **HNSW Index Scan** | **1.5 ms** |
+
+**Decision.** Migration 0005 moves `response` and `usage` into
+`cache_payloads`, keyed by entry id with `ON DELETE CASCADE`. The
+ordering scan touches only the narrow `cache_entries`; the winning row's
+payload is then a single primary-key lookup costed at 8 units. The
+lookup SQL is otherwise unchanged — this is a schema fix, not a query
+fix. `PutEntry` writes both rows in one statement (a CTE whose
+`RETURNING id` feeds the payload upsert), so one round trip stays one
+round trip and the two tables cannot diverge. The migration forces a
+table rewrite with a no-op type change, because `DROP COLUMN` only marks
+the attribute dropped: the bytes stay in every existing tuple, the heap
+stays wide, and the fix would otherwise do nothing on upgrade until some
+later vacuum. `VACUUM FULL` would also work but cannot run inside the
+migration's transaction.
+
+**Rejected.** Keeping the payload and tuning the planner: all five knobs
+above were measured and none moves the decision, because none of them
+changes the estimated row count on the index path. Dropping the
+`expires_at` btree so it stops winning when sequential scans are
+disabled: it is the janitor's index, and removing it treats a symptom of
+a cost estimate rather than its cause. Raising `cosine_distance`'s cost
+permanently: it makes the sequential scan more honest (cost 675 → 1603)
+but still loses to a heap-fetch estimate for 3,748 rows, and it edits an
+extension's catalog entry for no measured benefit.
+
+**Consequences.** End to end on the pinned bench stack, same scenario and
+rates, ~3,700 entries both times: 376.7 → 198.8 ms p50 at 50/s, 704.2 →
+379.2 ms at 200/s, with the lookup itself going 26.9 ms → 1.9 ms. The
+write path costs about 2 % more (`cache-miss` 335.2 → 342.5 ms p50)
+because each write now inserts two rows; that is the price of the fix and
+it is paid on misses only.
+
+**What this does not fix, stated plainly.** 122.8 ms of internal time
+against a 1.9 ms lookup means the plan was not the only cost. At the same
+200/s the tier serves 23.8 ms against a two-row table and 379.2 ms
+against 3,694 rows, and the isolated lookup difference (1.3 ms vs 1.9 ms)
+comes nowhere near explaining that. Something still scales with index
+size under concurrency — the leading candidates are HNSW scan CPU on the
+single physical core the bench stack pins Postgres to, and the number of
+Postgres round trips per request (exact lookup, semantic lookup,
+`hit_count` UPDATE, synchronous usage INSERT). #35 attributed all of this
+to the sequential scan; only part of it was. The rest is open, and is
+recorded as open rather than folded into this fix's result.
+
+**Consequence for the tests.** The regression test written earlier in
+Phase 8 (#37) stored a 200-byte payload, so it passed against the bug it
+was written to catch. Row width being the entire variable, a plan test
+whose rows are not production-width certifies nothing. It now pads to the
+~1.2 kB the benchmark produces, EXPLAINs the statement `GetSemantic`
+actually runs, asserts the HNSW index is chosen without forcing it, and
+logs the heap page count so a future failure says why.
