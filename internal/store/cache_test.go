@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -48,13 +49,25 @@ func TestCacheSchema(t *testing.T) {
 	if want := "USING hnsw (embedding vector_cosine_ops)"; !strings.Contains(idx, want) {
 		t.Errorf("index %q lacks %q", idx, want)
 	}
+	// The payload lives in its own table so the vector table stays narrow
+	// enough for the planner to choose the HNSW index (#41); cache_entries
+	// must not carry it back.
+	var wide int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'cache_entries' AND column_name IN ('response', 'usage')`).Scan(&wide); err != nil {
+		t.Fatal(err)
+	}
+	if wide != 0 {
+		t.Errorf("cache_entries carries %d payload column(s); they belong in cache_payloads", wide)
+	}
+
 	// A vector without its model name is rejected by the CHECK.
 	_, key, err := s.CreateKey(ctx, "cache-schema", KeyLimits{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.pool.Exec(ctx, `INSERT INTO cache_entries (key_id, model, params_hash, request_hash, embedding, response, usage, created_at, expires_at)
-		VALUES ($1, 'm', 'p', 'r', $2::vector, '{}', '{}', now(), now())`, key.ID, "["+strings.TrimSuffix(strings.Repeat("0,", 1536), ",")+"]")
+	_, err = s.pool.Exec(ctx, `INSERT INTO cache_entries (key_id, model, params_hash, request_hash, embedding, created_at, expires_at)
+		VALUES ($1, 'm', 'p', 'r', $2::vector, now(), now())`, key.ID, "["+strings.TrimSuffix(strings.Repeat("0,", 1536), ",")+"]")
 	if err == nil {
 		t.Error("embedding without embedding_model should violate cache_entries_embedding_pair")
 	}
@@ -380,5 +393,132 @@ func TestCacheSemanticRecallUnderFilter(t *testing.T) {
 	}
 	if sim < 0.9799 || sim > 0.9801 {
 		t.Errorf("similarity %.5f, want 0.98", sim)
+	}
+}
+
+// TestCacheSemanticLookupUsesTheVectorIndex pins the planner's *unforced*
+// choice for the real GetSemantic query at a table size where a
+// sequential scan is a plausible alternative.
+//
+// It exists because DECISIONS #35 recorded the opposite — that the lookup
+// never reaches its HNSW index and degrades to a 28ms sequential scan —
+// and #41 could not reproduce that on any data it could construct. A
+// belief about a query plan is worth nothing without something that
+// re-checks it, so this is that check. Unlike
+// TestCacheSemanticRecallUnderFilter, it must not force the index: what
+// is under test is precisely whether the planner picks it on its own.
+func TestCacheSemanticLookupUsesTheVectorIndex(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	_, key, _ := s.CreateKey(ctx, "planner", KeyLimits{})
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// One key holds every row, so the key filter excludes nothing and the
+	// planner has the largest candidate set the scope rules allow. The
+	// prompts are the near-duplicate shape the benchmark's workload sends:
+	// distinct text, all of it clustered around one centroid, which is the
+	// geometry a semantic cache actually accumulates.
+	//
+	// The payload is padded to the size the benchmark's own entries reach
+	// (a 512-character prompt and a 64-token completion, ~1.2 kB of JSON).
+	// This is not incidental: an earlier version of this test stored a
+	// 200-byte payload, passed, and certified nothing, because row width
+	// is the entire variable that decides this plan (#41). If the payload
+	// ever moves back into cache_entries, this test is what notices.
+	const rows = 3000
+	padding := strings.Repeat("x", 1200)
+	batch := &pgx.Batch{}
+	for i := range rows {
+		e := semanticEntry(key.ID, fmt.Sprintf("r%d", i), fmt.Sprintf("@group=g @dist=0.03 paraphrase %d", i), now)
+		e.Response.Choices[0].Message.Content = padding
+		response, err := json.Marshal(e.Response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		usageJSON, err := json.Marshal(e.Usage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch.Queue(`WITH entry AS (
+				INSERT INTO cache_entries
+				(key_id, model, params_hash, request_hash, embedding_model, embedding, created_at, expires_at)
+				VALUES ($1,$2,$3,$4,$5,$6,$9,$10) RETURNING id
+			)
+			INSERT INTO cache_payloads (entry_id, response, usage) SELECT id, $7, $8 FROM entry`,
+			e.KeyID, e.Model, e.ParamsHash, e.RequestHash, e.EmbeddingModel,
+			pgvector.NewVector(e.Embedding), string(response), string(usageJSON), e.CreatedAt, e.ExpiresAt)
+	}
+	if err := s.pool.SendBatch(ctx, batch).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, `ANALYZE cache_entries`); err != nil {
+		t.Fatal(err)
+	}
+
+	q := semQuery(key.ID, "@group=g @dist=0.03 paraphrase 7", now)
+	// The same transaction settings GetSemantic uses, and nothing else:
+	// no enable_seqscan, so this is the plan production gets.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	for _, kv := range [][2]string{
+		{"hnsw.iterative_scan", "relaxed_order"},
+		{"hnsw.ef_search", strconv.Itoa(q.EFSearch)},
+		{"hnsw.max_scan_tuples", strconv.Itoa(q.MaxScanTuples)},
+	} {
+		if _, err := tx.Exec(ctx, `SELECT set_config($1, $2, true)`, kv[0], kv[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	explain, err := tx.Query(ctx, `EXPLAIN (ANALYZE, TIMING)
+		WITH nearest AS (
+			SELECT id, expires_at, embedding <=> $1 AS distance
+			FROM cache_entries
+			WHERE key_id = $2 AND model = $3 AND params_hash = $4 AND embedding_model = $5 AND expires_at > $6
+			ORDER BY embedding <=> $1 LIMIT 1
+		)
+		SELECT n.id, p.response, n.distance FROM nearest n JOIN cache_payloads p ON p.entry_id = n.id`,
+		pgvector.NewVector(q.Vector), q.KeyID, q.Model, q.ParamsHash, q.EmbeddingModel, q.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for explain.Next() {
+		var line string
+		if err := explain.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(line + "\n")
+	}
+	explain.Close()
+	if err := explain.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	var heapPages int
+	if err := tx.QueryRow(ctx, `SELECT relpages FROM pg_class WHERE relname = 'cache_entries'`).Scan(&heapPages); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("plan over %d entries (cache_entries heap: %d pages):\n%s", rows, heapPages, plan.String())
+	if !strings.Contains(plan.String(), "Index Scan using cache_entries_embedding_idx") {
+		t.Errorf("the semantic lookup does not use the HNSW index over %d entries; plan was:\n%s", rows, plan.String())
+	}
+	if strings.Contains(plan.String(), "Seq Scan on cache_entries") {
+		t.Errorf("the semantic lookup fell back to a sequential scan over %d entries; plan was:\n%s", rows, plan.String())
+	}
+
+	// And the lookup still returns the right row through the real code
+	// path, so a fast plan is not being bought with a wrong answer.
+	got, sim, err := s.GetSemantic(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatalf("no entry found among %d", rows)
+	}
+	if got.RequestHash != "r7" || sim < 0.999 {
+		t.Errorf("nearest = %s at similarity %.4f, want r7 at ~1.0", got.RequestHash, sim)
 	}
 }

@@ -38,7 +38,7 @@ func testStore(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
-	if _, err := s.pool.Exec(ctx, `DROP TABLE IF EXISTS cache_entries, usage_events, api_keys, schema_migrations`); err != nil {
+	if _, err := s.pool.Exec(ctx, `DROP TABLE IF EXISTS cache_payloads, cache_entries, usage_events, api_keys, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Migrate(ctx); err != nil {

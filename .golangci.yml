@@ -4,6 +4,17 @@
 # defects, no style bikeshedding, so a finding is always worth acting on.
 version: "2"
 
+run:
+  # Without this the //go:build integration files are invisible to every
+  # linter, which is most of the store and rate-limit test code. The key
+  # belongs under `run`: at the top level it is silently ignored, so this
+  # was checked by planting a deliberate error in an integration-tagged
+  # file and confirming the linter reports it. `golangci-lint config
+  # verify` would also catch it but downloads its schema, which is not a
+  # dependency the build should have.
+  build-tags:
+    - integration
+
 linters:
   default: none
   enable:

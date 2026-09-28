@@ -20,9 +20,9 @@ func (s *Store) GetExact(ctx context.Context, keyID int64, requestHash string, n
 	var e cache.Entry
 	var response, usage []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, key_id, model, params_hash, request_hash, response, usage, created_at, expires_at, hit_count
-		FROM cache_entries
-		WHERE key_id = $1 AND request_hash = $2 AND expires_at > $3`,
+		SELECT e.id, e.key_id, e.model, e.params_hash, e.request_hash, p.response, p.usage, e.created_at, e.expires_at, e.hit_count
+		FROM cache_entries e JOIN cache_payloads p ON p.entry_id = e.id
+		WHERE e.key_id = $1 AND e.request_hash = $2 AND e.expires_at > $3`,
 		keyID, requestHash, now,
 	).Scan(&e.ID, &e.KeyID, &e.Model, &e.ParamsHash, &e.RequestHash, &response, &usage, &e.CreatedAt, &e.ExpiresAt, &e.HitCount)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -72,13 +72,23 @@ func (s *Store) GetSemantic(ctx context.Context, q cache.SemanticQuery) (*cache.
 	var response, usage []byte
 	var distance float64
 	vec := pgvector.NewVector(q.Vector)
+	// The ordering scan touches only cache_entries, which carries no
+	// payload (migration 0005): the planner prices this index path as if
+	// it returns every matching row, so every byte in that table is a
+	// byte it charges the vector index for. The winning row's payload is
+	// then one primary-key lookup, costed at 8 units (DECISIONS #41).
 	err = tx.QueryRow(ctx, `
-		SELECT id, key_id, model, params_hash, request_hash, embedding_model, response, usage, created_at, expires_at, hit_count,
-		       embedding <=> $1 AS distance
-		FROM cache_entries
-		WHERE key_id = $2 AND model = $3 AND params_hash = $4 AND embedding_model = $5 AND expires_at > $6
-		ORDER BY embedding <=> $1
-		LIMIT 1`,
+		WITH nearest AS (
+			SELECT id, key_id, model, params_hash, request_hash, embedding_model, created_at, expires_at, hit_count,
+			       embedding <=> $1 AS distance
+			FROM cache_entries
+			WHERE key_id = $2 AND model = $3 AND params_hash = $4 AND embedding_model = $5 AND expires_at > $6
+			ORDER BY embedding <=> $1
+			LIMIT 1
+		)
+		SELECT n.id, n.key_id, n.model, n.params_hash, n.request_hash, n.embedding_model, p.response, p.usage,
+		       n.created_at, n.expires_at, n.hit_count, n.distance
+		FROM nearest n JOIN cache_payloads p ON p.entry_id = n.id`,
 		vec, q.KeyID, q.Model, q.ParamsHash, q.EmbeddingModel, q.Now,
 	).Scan(&e.ID, &e.KeyID, &e.Model, &e.ParamsHash, &e.RequestHash, &e.EmbeddingModel, &response, &usage, &e.CreatedAt, &e.ExpiresAt, &e.HitCount, &distance)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -121,13 +131,22 @@ func (s *Store) PutEntry(ctx context.Context, e cache.Entry) error {
 		v := pgvector.NewVector(e.Embedding)
 		emb = &v
 	}
+	// Both rows in one statement: the CTE upserts the entry and returns
+	// its id (RETURNING fires for the UPDATE branch too), and the payload
+	// upsert uses it. One round trip, and the two tables cannot diverge
+	// because a single statement is atomic.
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO cache_entries (key_id, model, params_hash, request_hash, embedding_model, embedding, response, usage, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		ON CONFLICT (key_id, request_hash) DO UPDATE SET
-			embedding_model = EXCLUDED.embedding_model, embedding = EXCLUDED.embedding,
-			response = EXCLUDED.response, usage = EXCLUDED.usage,
-			created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at, hit_count = 0`,
+		WITH entry AS (
+			INSERT INTO cache_entries (key_id, model, params_hash, request_hash, embedding_model, embedding, created_at, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $9, $10)
+			ON CONFLICT (key_id, request_hash) DO UPDATE SET
+				embedding_model = EXCLUDED.embedding_model, embedding = EXCLUDED.embedding,
+				created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at, hit_count = 0
+			RETURNING id
+		)
+		INSERT INTO cache_payloads (entry_id, response, usage)
+		SELECT id, $7, $8 FROM entry
+		ON CONFLICT (entry_id) DO UPDATE SET response = EXCLUDED.response, usage = EXCLUDED.usage`,
 		e.KeyID, e.Model, e.ParamsHash, e.RequestHash, embModel, emb, string(response), string(usage), e.CreatedAt, e.ExpiresAt)
 	if err != nil {
 		return fmt.Errorf("store: cache upsert: %w", err)
