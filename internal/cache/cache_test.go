@@ -204,8 +204,12 @@ func TestLookupHitMissAndIsolation(t *testing.T) {
 	if m := c.Metrics(); m.Get(MetricExactHits) != 1 || m.Get(MetricMisses) != 2 || m.Bypasses(ReasonHeader) != 1 {
 		t.Errorf("metrics: hits=%d misses=%d bypass.header=%d", m.Get(MetricExactHits), m.Get(MetricMisses), m.Bypasses(ReasonHeader))
 	}
-	var v map[string]any
-	if err := json.Unmarshal([]byte(c.Metrics().Var().String()), &v); err != nil || v["bypass"].(map[string]any)["header"].(float64) != 1 {
+	// The expvar JSON is what /debug/vars serves, so its nesting is part
+	// of the contract; decoding into a typed shape states that shape.
+	var v struct {
+		Bypass map[string]int `json:"bypass"`
+	}
+	if err := json.Unmarshal([]byte(c.Metrics().Var().String()), &v); err != nil || v.Bypass["header"] != 1 {
 		t.Errorf("expvar JSON: %s (%v)", c.Metrics().Var().String(), err)
 	}
 }

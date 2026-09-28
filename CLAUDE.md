@@ -214,3 +214,18 @@ the synchronous usage write; no saturation point found (4337 req/s vs the
 mock's 4837); semantic lookup never reaches its HNSW index (seq scan 28ms vs
 index 2ms), so that tier's capacity is a few thousand rows and the Zipf
 hit-rate scenario is blocked. Details: DECISIONS #34–#35.
+
+### Phase 8 (2026-09-28)
+CI on GitHub Actions: `lint` / `unit` / `fuzz` / `integration` (pgvector
+service container) / `compose` (`docker compose up` + `smoke.sh`), all
+invoking the committed scripts; `scripts/integration.sh` starts compose
+only when `LLMGW_TEST_DATABASE_URL` is unset. `scripts/gotest.sh` parses
+`go test -json` and fails on any skipped test. Dockerfile pinned to Go
+1.25 to match `go.mod`. golangci-lint (errcheck, govet, staticcheck,
+ineffassign) as a pinned binary, never a module dep; one justified
+`nolint` in the repo. `middleware.Recover`: uncommitted → 500 in the
+OpenAI envelope, committed → `http.ErrAbortHandler`; `AccessLog` now logs
+from a defer. Three fuzz targets (SSE reader, SSE write/read round trip,
+OpenAI decode), 30s each in CI. The round-trip target found a real bug:
+`sse.Writer.Send` corrupted any payload containing a newline; now encoded
+as multiple `data:` lines, `\r` rejected. Details: DECISIONS #37–#39.

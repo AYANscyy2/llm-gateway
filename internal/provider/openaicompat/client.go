@@ -33,9 +33,7 @@ type Client struct {
 // on streams; http.Client.Timeout is deliberately unset so long streams
 // are never cut by it.
 func New(baseURL, apiKey string, requestTimeout time.Duration) *Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = requestTimeout
-	transport.MaxIdleConnsPerHost = 32
+	transport := provider.NewTransport(requestTimeout)
 	return &Client{
 		baseURL:        strings.TrimRight(baseURL, "/"),
 		apiKey:         apiKey,

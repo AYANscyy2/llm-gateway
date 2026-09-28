@@ -325,7 +325,7 @@ func TestShutdownLetsStreamFinishWithinDrain(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	testutil.CloseIdleConns()
 }
 
 func TestShutdownPastDrainCancelsUpstream(t *testing.T) {
@@ -362,5 +362,5 @@ func TestShutdownPastDrainCancelsUpstream(t *testing.T) {
 	if got.done() {
 		t.Error("client must not see [DONE] on a cut stream")
 	}
-	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	testutil.CloseIdleConns()
 }

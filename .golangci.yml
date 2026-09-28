@@ -1,0 +1,30 @@
+# golangci-lint is a CI tool, not a module dependency: it is installed as a
+# pinned binary by the workflow and by `make lint`, so nothing here reaches
+# go.mod. The set is deliberately small -- four linters that only report
+# defects, no style bikeshedding, so a finding is always worth acting on.
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck     # an ignored error is the bug class this codebase cares about most
+    - govet        # same analyzers as `go vet`, run over the test files too
+    - staticcheck  # correctness and dead-code analysis
+    - ineffassign  # assignments that are never read
+
+  settings:
+    errcheck:
+      # A deliberate discard is written as `_ =`; requiring it keeps the
+      # intent visible at the call site.
+      check-blank: false
+      check-type-assertions: true
+
+  exclusions:
+    generated: lax
+    presets:
+      - comments      # missing doc comments are not this tool's call
+      - std-error-handling
+
+formatters:
+  enable:
+    - gofmt

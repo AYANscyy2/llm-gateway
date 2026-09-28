@@ -29,9 +29,7 @@ type Client struct {
 // context, not http.Client.Timeout, so the same transport can later serve
 // long-lived streams.
 func New(baseURL, apiKey string, requestTimeout time.Duration) *Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = requestTimeout
-	transport.MaxIdleConnsPerHost = 32
+	transport := provider.NewTransport(requestTimeout)
 	return &Client{
 		baseURL:        strings.TrimRight(baseURL, "/"),
 		apiKey:         apiKey,

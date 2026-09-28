@@ -178,7 +178,10 @@ func (g *Gateway) Handler() http.Handler {
 	api.Handle("/", notFound)
 	mux.Handle("/v1/", auth.Middleware(g.deps.Keys, g.logger, api))
 	mux.Handle("/", notFound)
-	return middleware.RequestID(middleware.AccessLog(g.logger, mux))
+	// Recover sits inside AccessLog so the access line records the 500 it
+	// writes, and inside RequestID so the stack is logged with the same
+	// request_id the client was given.
+	return middleware.RequestID(middleware.AccessLog(g.logger, middleware.Recover(g.logger, mux)))
 }
 
 func (g *Gateway) chatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -599,13 +602,13 @@ func (g *Gateway) mapProviderError(ctx context.Context, err error) (int, openai.
 	)
 	switch {
 	case errors.As(err, &upstream):
-		switch {
-		case upstream.Status == http.StatusTooManyRequests:
+		switch upstream.Status {
+		case http.StatusTooManyRequests:
 			return http.StatusTooManyRequests, detail(openai.ErrTypeRateLimit, "upstream rate limit exceeded, retry later", "", "rate_limit_exceeded")
-		case upstream.Status == http.StatusUnauthorized, upstream.Status == http.StatusForbidden:
+		case http.StatusUnauthorized, http.StatusForbidden:
 			// Our credential, not the client's: never surface as 401.
 			return http.StatusInternalServerError, detail(openai.ErrTypeAPI, "gateway is misconfigured for this provider", "", "upstream_auth_error")
-		case upstream.Status == http.StatusBadRequest:
+		case http.StatusBadRequest:
 			// A 400 from upstream means our translation produced something
 			// it rejected; that's a gateway bug, not a client error.
 			return http.StatusBadGateway, detail(openai.ErrTypeAPI, "upstream rejected the translated request", "", "upstream_bad_request")

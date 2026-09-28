@@ -1181,3 +1181,148 @@ off until measured per model, with the false-hit column as the thing to read.
 `-embeddings-url` and `-key-env` mean the next run can be against any
 provider without touching the shipped adapter, whose path contract is
 unchanged.
+
+## 37. CI runs the committed scripts, and a skipped test fails the build (Phase 8)
+
+**Context.** `make verify` has been the definition of "this phase is done"
+since Phase 1: gofmt, vet, `go test -race`, the integration suite behind
+`-tags=integration`, and the compose smoke test. It only ever ran on one
+laptop. Phase 8 puts it on GitHub Actions, which raises a question the
+Makefile never had to answer: CI has no `docker compose`-shaped Postgres
+sitting on port 5433, it has a service container.
+
+**Decision.** The workflow invokes the same scripts, and injects the
+database instead of describing the suite again. `scripts/integration.sh`
+starts compose only when `LLMGW_TEST_DATABASE_URL` is unset; CI sets it to
+the `pgvector/pgvector:pg16` service container and the script runs the
+identical `go test -p 1 -tags=integration ./...` a laptop runs. Five jobs:
+`lint` (gofmt as a failure, `go vet`, golangci-lint), `unit`, `fuzz`,
+`integration`, and `compose` (`docker compose up --build --wait` +
+`smoke.sh`), so the compose path is verified on every push rather than
+before a release. Go's version comes from `go.mod` via `setup-go`, and the
+Dockerfile moved from `golang:1.26-alpine` to `1.25-alpine` so the image and
+the tested toolchain are the same one.
+
+Skips are turned into failures. `scripts/gotest.sh` runs `go test -json`,
+reproduces the human-readable output through `jq`, and fails if any event
+has `Action == "skip"` with a non-null `.Test` — the non-null check matters
+because a package with no test files reports a skip of its own. #13 decided
+that database tests `t.Fatal` rather than skip; this is the mechanism that
+keeps that true, since nothing else distinguishes "ran and passed" from
+"never ran" in a green summary. Verified by committing a `t.Skip`
+temporarily and watching the runner exit 1.
+
+golangci-lint (errcheck, govet, staticcheck, ineffassign) is installed as a
+pinned binary by both CI and `make lint`, so it never enters `go.mod`.
+
+**Rejected.** Inlining the test commands into the YAML: it reads better in
+the workflow file, but it forks the definition of the suite — the next
+phase that adds a flag to `integration.sh` leaves CI running the previous
+command, and the badge starts certifying something nobody runs locally. For
+a project whose rule is that every README claim is backed by a committed
+run, that is the worse failure. Also rejected: the
+`golangci-lint-action`, in favour of a `go install` at a pinned version —
+one less third-party action, and one version string shared with the
+Makefile. And `-race` during fuzzing: it costs roughly an order of
+magnitude in executions per second, and the seed corpus already runs under
+`-race` in the unit job.
+
+**Consequences.** CI is about six minutes wall clock, with lint/unit/fuzz
+failing inside three. A change to the integration or smoke procedure is
+made once, in the script. The two Go version pins (`go.mod`, Dockerfile)
+and the two golangci-lint pins (Makefile, workflow) must be kept in step by
+hand; both pairs carry a comment saying so.
+
+## 38. Fuzzing the two parsers, and the writer defect it found (Phase 8)
+
+**Context.** Two places in the gateway consume bytes it did not produce:
+`sse.Reader`, which parses whatever an upstream streams back, and
+`openai.DecodeChatRequest`, which parses client request bodies. Both were
+table-tested against the inputs we thought of.
+
+**Decision.** Three stdlib fuzz targets, 30s each in CI, seeded from the
+existing table cases:
+
+- `FuzzReaderNext` — arbitrary bytes, optionally delivered in small chunks
+  and under a small line limit. Properties: no panic, termination within
+  one event per input byte, every error is `io.EOF` or `ErrLineTooLong`,
+  and the total bytes returned never exceed the bytes given.
+- `FuzzWriteRead` — anything `Writer.Send` accepts must parse back through
+  `Reader` as exactly one event with identical data.
+- `FuzzDecodeChatRequest` — no panic, and on success `Unsupported` is
+  exactly the set of unknown non-null top-level keys, recomputed
+  independently from a `map[string]json.RawMessage` decode against a
+  duplicated field list, so the test cannot agree with the decoder by
+  construction. The decoded request is then run through
+  `provider.ValidateRequest`, which must not reject a parameter that is not
+  in the request.
+
+**The defect.** `FuzzWriteRead` failed on its second seed. `Writer.Send`
+wrote `data: %s\n\n` with the payload interpolated raw, so a payload
+containing a newline ended the event early: `Send("line1\nline2")` put
+`data: line1\nline2\n\n` on the wire, which a conforming reader — including
+ours — parses as the single event `line1`. The rest was silently dropped.
+`Send` now emits one `data:` line per line of payload, as the SSE spec
+requires, and rejects a payload containing a carriage return with
+`ErrUnencodableData`, since `\r` is a line terminator on the wire and has no
+escape. The whole event is still built in one buffer and written once.
+
+This was not reachable in production: every payload the gateway sends is
+either `json.Marshal` output, which escapes newlines, or `[DONE]`. It was a
+latent trap for the next thing to write a non-JSON event, and the fix makes
+the round trip unconditional, which is what the fuzz target now asserts.
+
+**Rejected.** Documenting "data must not contain newlines" as a precondition
+instead of handling it: the format has an encoding for this exact case, and
+a contract that a caller can violate silently is worse than three lines of
+encoding. Fuzzing the canonical cache-key builder as well: it consumes
+already-decoded requests, not untrusted bytes, and `TestParamsHashCoverage`
+already pins its field list.
+
+**Consequences.** `make fuzz` runs the same 30s per target as CI. A crasher
+found in CI is written to the package's `testdata/fuzz/` and uploaded as a
+build artifact, since it otherwise dies with the runner; committed crashers
+become permanent regression cases. `TestWriterMultiLineData` pins the new
+encoding, including the two rejected carriage-return forms.
+
+## 39. Panics answer in the OpenAI error shape, or abort a committed stream (Phase 8)
+
+**Context.** `net/http` already recovers a panicking handler, so one bad
+request has never taken the process down. What it does is invisible: the
+client gets a closed connection with no body, and the stack goes to stderr
+outside the JSON log, with no request_id to tie it to anything.
+
+**Decision.** `middleware.Recover`, placed inside `AccessLog` and inside
+`RequestID` — inside `AccessLog` so the access line records the 500 it
+writes rather than a 200, inside `RequestID` so the stack carries the same
+request_id the client was handed. Uncommitted responses get a 500 in the
+standard envelope (`api_error` / `internal_error`), with the panic value
+logged and never sent. A committed response — a stream past its first
+content-bearing chunk, #21 — cannot be answered, so it re-panics with
+`http.ErrAbortHandler`: the stdlib's own signal to drop the connection
+without printing a second stack. An `ErrAbortHandler` arriving from below is
+passed through untouched.
+
+Commitment is tracked by a `ResponseWriter` wrapper that intercepts
+`FlushError` as well as `Write` and `WriteHeader`, because
+`http.ResponseController.Flush` reaches the real writer through `Unwrap`: a
+handler that flushed without an explicit `WriteHeader` has still sent its
+headers, and must not then be handed a JSON body. `AccessLog` now emits its
+line from a `defer`, so a request that aborts still appears in the log —
+an aborted request vanishing from the access log is precisely the case an
+operator needs to see.
+
+**Rejected.** Writing the 500 regardless of commitment: it appends a JSON
+object to a half-written SSE stream, which is worse than a truncated one —
+the client parses it as a chunk. Recovering per goroutine inside the cache
+writer and the janitor: `recover` does not cross goroutines, those are
+long-lived and owned by `Cache.Run`, and a panic there is a bug that should
+stop the process rather than leave a queue quietly unserviced.
+
+**Consequences.** A panic now costs one request and one log line. The test
+that matters is `TestPanicDoesNotDisturbConcurrentStream`: a slow stream
+runs while eight panicking requests hit the same server, and every chunk
+still arrives, in order, with each panicking request getting its own
+well-formed 500. The added wrapper is checked not to hide
+`SetWriteDeadline`, which `sse.Writer` needs for its rolling per-write
+deadline (#8).

@@ -71,7 +71,7 @@ func TestDrainWaitsForInflight(t *testing.T) {
 	if resp := <-respc; resp == nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("in-flight request should complete, got %v", resp)
 	}
-	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	testutil.CloseIdleConns()
 }
 
 func TestDrainTimeoutCancelsInflight(t *testing.T) {
@@ -99,5 +99,5 @@ func TestDrainTimeoutCancelsInflight(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("handler context was not cancelled after drain timeout")
 	}
-	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	testutil.CloseIdleConns()
 }

@@ -50,7 +50,23 @@ func TestEmbedGeometry(t *testing.T) {
 func TestEmbeddingsEndpoint(t *testing.T) {
 	srv := httptest.NewServer(New(Options{}).Handler())
 	defer srv.Close()
-	post := func(body string, hdrs map[string]string) (*http.Response, map[string]any) {
+	// Decoded into a typed shape rather than map[string]any: the wire
+	// contract is what this test is about, and a missing field should
+	// read as a zero value in a comparison, not as a panic in a cast.
+	type embeddingsResponse struct {
+		Object string `json:"object"`
+		Data   []struct {
+			Embedding []float64 `json:"embedding"`
+			Index     int       `json:"index"`
+		} `json:"data"`
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+		} `json:"usage"`
+		Error struct {
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	post := func(body string, hdrs map[string]string) (*http.Response, embeddingsResponse) {
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/embeddings", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer k")
 		for k, v := range hdrs {
@@ -61,32 +77,31 @@ func TestEmbeddingsEndpoint(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
-		var out map[string]any
+		var out embeddingsResponse
 		_ = json.NewDecoder(resp.Body).Decode(&out)
 		return resp, out
 	}
 	resp, out := post(`{"model":"emb","input":"@group=a one two three","dimensions":8}`, nil)
-	if resp.StatusCode != 200 || out["object"] != "list" {
-		t.Fatalf("%d %v", resp.StatusCode, out)
+	if resp.StatusCode != 200 || out.Object != "list" {
+		t.Fatalf("%d %+v", resp.StatusCode, out)
 	}
-	data := out["data"].([]any)[0].(map[string]any)["embedding"].([]any)
-	if len(data) != 8 {
-		t.Errorf("dimensions not honored: %d", len(data))
+	if len(out.Data) != 1 || len(out.Data[0].Embedding) != 8 {
+		t.Errorf("dimensions not honored: %+v", out.Data)
 	}
-	if u := out["usage"].(map[string]any); u["prompt_tokens"].(float64) != 4 {
-		t.Errorf("usage: %v", u)
+	if out.Usage.PromptTokens != 4 {
+		t.Errorf("usage: %+v", out.Usage)
 	}
 	resp, out = post(`{"model":"emb","input":["array form"]}`, nil)
-	if resp.StatusCode != 200 || len(out["data"].([]any)[0].(map[string]any)["embedding"].([]any)) != defaultEmbeddingDims {
-		t.Errorf("array input / default dims: %d", resp.StatusCode)
+	if resp.StatusCode != 200 || len(out.Data) != 1 || len(out.Data[0].Embedding) != defaultEmbeddingDims {
+		t.Errorf("array input / default dims: %d %+v", resp.StatusCode, out.Data)
 	}
 	resp, _ = post(`{"model":"emb","input":["a","b"]}`, nil)
 	if resp.StatusCode != 400 {
 		t.Errorf("batch input should be 400, got %d", resp.StatusCode)
 	}
 	resp, out = post(`{"model":"emb","input":"x"}`, map[string]string{HeaderStatus: "429"})
-	if resp.StatusCode != 429 || out["error"].(map[string]any)["type"] != "rate_limit_error" {
-		t.Errorf("forced status: %d %v", resp.StatusCode, out)
+	if resp.StatusCode != 429 || out.Error.Type != "rate_limit_error" {
+		t.Errorf("forced status: %d %+v", resp.StatusCode, out)
 	}
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/embeddings", strings.NewReader(`{"model":"emb","input":"x"}`))
 	if resp, _ := http.DefaultClient.Do(req); resp.StatusCode != 401 {

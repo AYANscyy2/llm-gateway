@@ -11,6 +11,26 @@ import (
 	"time"
 )
 
+// NewTransport is the outbound transport every adapter uses: a clone of
+// the stdlib default with ResponseHeaderTimeout set and a larger
+// per-host idle pool. http.Client.Timeout stays unset on purpose -- it is
+// one deadline for the whole exchange and would cut a long stream --
+// so time-to-headers is bounded here and the body by the request context.
+//
+// The type assertion is checked rather than assumed: http.DefaultTransport
+// is documented as *http.Transport, but a program that replaced it should
+// get a working client, not a panic inside a constructor.
+func NewTransport(responseHeaderTimeout time.Duration) *http.Transport {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		base = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	t := base.Clone()
+	t.ResponseHeaderTimeout = responseHeaderTimeout
+	t.MaxIdleConnsPerHost = 32
+	return t
+}
+
 // ClassifyTransportError maps an error from http.Client.Do or a body read
 // onto the sentinel errors above. Client cancellation is passed through
 // unwrapped so the gateway can tell it apart from an upstream fault.

@@ -1,0 +1,135 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A new push supersedes the run in flight for the same ref.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Not a module dependency: golangci-lint is installed as a pinned binary
+  # so nothing it needs reaches go.mod (CLAUDE.md).
+  GOLANGCI_LINT_VERSION: v2.6.1
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: gofmt
+        # gofmt exits 0 whatever it finds, so the output is the signal.
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "not gofmt'd:"; echo "$unformatted"
+            gofmt -d .
+            exit 1
+          fi
+      - run: go vet ./...
+      # Installed here rather than through golangci-lint-action: one less
+      # third-party action in the supply chain, and the version pin lives
+      # in one place that `make lint` uses too, so local and CI agree.
+      - name: install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${{ env.GOLANGCI_LINT_VERSION }}
+      - run: golangci-lint run --timeout=5m ./...
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go build ./...
+      # gotest.sh fails the job on a skipped test.
+      - run: ./scripts/gotest.sh -race -count=1 ./...
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # go test runs one fuzz target per invocation, so the targets are
+      # listed explicitly rather than matched by a pattern: a target added
+      # without a line here would silently never be fuzzed.
+      # -race is off: it costs roughly an order of magnitude in execs, and
+      # the seed corpus is already run under -race by the unit job.
+      - name: fuzz
+        run: |
+          set -euo pipefail
+          targets=(
+            "./internal/sse:FuzzReaderNext"
+            "./internal/sse:FuzzWriteRead"
+            "./internal/openai:FuzzDecodeChatRequest"
+          )
+          for t in "${targets[@]}"; do
+            pkg=${t%%:*}; fn=${t##*:}
+            echo "::group::$fn"
+            go test -count=1 -run='^$' -fuzz="^${fn}\$" -fuzztime=30s "$pkg"
+            echo "::endgroup::"
+          done
+      # A crasher is written to <pkg>/testdata/fuzz/<Target>/ in the
+      # runner's workspace; without this it dies with the runner.
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashers
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: ignore
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: llmgw
+          POSTGRES_PASSWORD: llmgw
+          POSTGRES_DB: llmgw
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U llmgw -d llmgw"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # Setting the URL is what tells the script a database already
+      # exists, so it runs the same suite without starting compose.
+      - run: ./scripts/integration.sh
+        env:
+          LLMGW_TEST_DATABASE_URL: postgres://llmgw:llmgw@localhost:5432/llmgw?sslmode=disable
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose up
+        run: docker compose up --build -d --wait
+      - run: ./scripts/smoke.sh
+      - name: logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: down
+        if: always()
+        run: docker compose down -v

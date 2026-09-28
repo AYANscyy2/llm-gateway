@@ -1,5 +1,7 @@
 # llmgw
 
+[![ci](https://github.com/AYANscyy2/llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/AYANscyy2/llm-gateway/actions/workflows/ci.yml)
+
 An OpenAI-compatible LLM gateway in Go. One endpoint in front of several
 providers, with the things a shared endpoint actually needs: per-key
 authentication and rate limiting, retry and failover across providers, a
@@ -652,27 +654,41 @@ single further call.
 ## Development
 
 ```bash
-make verify   # gofmt, go vet, go test -race, integration tests, compose smoke test
+make verify   # lint, unit tests, integration tests, compose smoke test
 ```
 
 The suites, in order of what they need:
 
 | command | needs |
 |---|---|
-| `go test -race ./...` | nothing |
-| `./scripts/integration.sh` | compose Postgres; runs `-tags=integration` |
+| `make lint` | nothing; gofmt, `go vet`, golangci-lint (pinned binary, not a module dep) |
+| `make unit` | nothing; `go test -race ./...` |
+| `make fuzz` | nothing; 30s per fuzz target, the same as CI |
+| `./scripts/integration.sh` | Postgres; starts compose unless `LLMGW_TEST_DATABASE_URL` is set |
 | `./scripts/smoke.sh` | the full compose stack |
 | `./scripts/bench.sh` | the pinned bench stack; writes `results/` |
+
+Every push runs all of these on GitHub Actions, including the compose path,
+so the badge above covers the same commands rather than a subset of them.
+CI invokes the committed scripts; the only thing it substitutes is where
+Postgres comes from (a service container instead of compose).
 
 Tests that need a database are behind a build tag and `t.Fatal` when
 `LLMGW_TEST_DATABASE_URL` is unset — they never skip, because a skip is
 silent in aggregate output and rots unnoticed. [#13](docs/DECISIONS.md)
+CI enforces that too: [`scripts/gotest.sh`](scripts/gotest.sh) parses
+`go test -json` and fails on any skipped test.
+
+Three fuzz targets run for 30s each on every push: the SSE reader, the
+SSE writer/reader round trip, and OpenAI request decoding. The round-trip
+target found a real defect in the SSE writer during Phase 8
+([#38](docs/DECISIONS.md)).
 
 Configuration is `config.yaml` for providers, models, retry, breaker and
 cache policy; environment variables for everything operational
 (`LLMGW_ADDR`, `LLMGW_DATABASE_URL`, `LLMGW_DRAIN_TIMEOUT`,
 `LLMGW_WRITE_TIMEOUT`, `LLMGW_ADMIN_ADDR`, `LLMGW_BENCH_METRICS`).
 
-[`docs/DECISIONS.md`](docs/DECISIONS.md) is the design record: 34 entries,
+[`docs/DECISIONS.md`](docs/DECISIONS.md) is the design record: 39 entries,
 each with the context, the decision, the alternative that was rejected, and
 the consequences. It is the best place to start reading.

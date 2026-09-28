@@ -77,15 +77,22 @@ func AccessLog(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w}
+		// Deferred so a request that unwinds past here still gets its
+		// line: Recover re-panics with http.ErrAbortHandler when a
+		// committed response cannot be answered, and an aborted request
+		// disappearing from the access log is exactly the case an
+		// operator needs to see.
+		defer func() {
+			if sw.status == 0 {
+				sw.status = http.StatusOK
+			}
+			logger.InfoContext(r.Context(), "request",
+				slog.String("method", r.Method),
+				slog.String("path", r.URL.Path),
+				slog.Int("status", sw.status),
+				slog.Duration("duration", time.Since(start)),
+			)
+		}()
 		next.ServeHTTP(sw, r)
-		if sw.status == 0 {
-			sw.status = http.StatusOK
-		}
-		logger.InfoContext(r.Context(), "request",
-			slog.String("method", r.Method),
-			slog.String("path", r.URL.Path),
-			slog.Int("status", sw.status),
-			slog.Duration("duration", time.Since(start)),
-		)
 	})
 }

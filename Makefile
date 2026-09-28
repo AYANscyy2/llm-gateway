@@ -1,11 +1,25 @@
-.PHONY: verify unit integration smoke bench bench-smoke
+.PHONY: verify lint unit fuzz integration smoke bench bench-smoke
 
-verify: unit integration smoke
+verify: lint unit integration smoke
 
-unit:
+# Pinned here and in .github/workflows/ci.yml; keep the two in step.
+GOLANGCI_LINT_VERSION := v2.6.1
+
+lint:
 	gofmt -l . | tee /dev/stderr | test -z "$$(cat)"
 	go vet ./...
-	go test -race -count=1 ./...
+	@test -x bin/golangci-lint || GOBIN=$$PWD/bin go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	./bin/golangci-lint run --timeout=5m ./...
+
+unit:
+	./scripts/gotest.sh -race -count=1 ./...
+
+# The same 30s per target CI runs. A crasher lands in the package's
+# testdata/fuzz and is committed as a regression case.
+fuzz:
+	go test -count=1 -run='^$$' -fuzz='^FuzzReaderNext$$' -fuzztime=30s ./internal/sse/
+	go test -count=1 -run='^$$' -fuzz='^FuzzWriteRead$$' -fuzztime=30s ./internal/sse/
+	go test -count=1 -run='^$$' -fuzz='^FuzzDecodeChatRequest$$' -fuzztime=30s ./internal/openai/
 
 integration:
 	./scripts/integration.sh

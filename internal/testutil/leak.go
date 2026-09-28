@@ -2,6 +2,7 @@
 package testutil
 
 import (
+	"net/http"
 	"runtime"
 	"strings"
 	"testing"
@@ -92,4 +93,14 @@ func summarize(stack string) string {
 		lines = lines[:6]
 	}
 	return strings.Join(lines, "\n")
+}
+
+// CloseIdleConns drops the shared transport's keep-alive connections.
+// Their reader goroutines are owned by http.Transport and outlive the
+// request, so a test that finishes right after one must close them or
+// NoLeaks sees them in the next test's "after" set.
+func CloseIdleConns() {
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
 }

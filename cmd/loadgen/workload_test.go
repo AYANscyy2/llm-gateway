@@ -136,8 +136,9 @@ func TestPadToKeepsPromptStable(t *testing.T) {
 }
 
 func TestStableSeedIsStable(t *testing.T) {
-	if stableSeed("gw-json") != stableSeed("gw-json") {
-		t.Error("seed is not stable across calls")
+	first, second := stableSeed("gw-json"), stableSeed("gw-json")
+	if first != second {
+		t.Errorf("seed is not stable across calls: %v vs %v", first, second)
 	}
 	if stableSeed("gw-json") == stableSeed("gw-stream") {
 		t.Error("different scenarios must not share a seed")

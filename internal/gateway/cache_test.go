@@ -142,11 +142,11 @@ func newCacheHarness(t *testing.T, defaults string) *cacheHarness {
 	}
 	inner := ch.m.Handler()
 	ch.mock = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ch.harness.mu.Lock()
+		ch.mu.Lock()
 		for k, v := range ch.mockHdrs {
 			r.Header.Set(k, v)
 		}
-		ch.harness.mu.Unlock()
+		ch.mu.Unlock()
 		inner.ServeHTTP(w, r)
 	}))
 	t.Cleanup(ch.mock.Close)
@@ -204,9 +204,13 @@ models:
 		"mock": anthropic.New(ch.mock.URL, "k", 2*time.Second),
 	}
 	emb := cfg.Cache.Embedding
+	embedder, ok := providers["oai"].(provider.Embedder)
+	if !ok {
+		t.Fatalf("the openai-compatible client must implement provider.Embedder")
+	}
 	ch.cache = cache.New(cache.Options{
 		Store: ch.store, Now: ch.clk.now, Logger: logger, JanitorInterval: time.Hour,
-		MaxInputChars: emb.MaxInputChars, Embedder: providers["oai"].(provider.Embedder),
+		MaxInputChars: emb.MaxInputChars, Embedder: embedder,
 		EmbeddingModel: emb.Model, Dims: emb.Dims, EmbeddingTimeout: emb.Timeout,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
