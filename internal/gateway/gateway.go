@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"expvar"
 	"fmt"
 	"io"
 	"log/slog"
@@ -165,9 +164,6 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	// expvar counters (cache hits/misses, Phase 7 reads them). Unauthenticated
-	// like /healthz; a real deployment would bind this to an admin listener.
-	mux.Handle("GET /debug/vars", expvar.Handler())
 	notFound := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		openai.WriteError(w, http.StatusNotFound, openai.ErrTypeInvalidRequest,
 			fmt.Sprintf("unknown route %s %s", r.Method, r.URL.Path), "", "")

@@ -543,9 +543,11 @@ recorded alternative.
   per model.
 * **No request coalescing.** Ten identical concurrent misses make ten
   upstream calls.
-* **The admin surface is thin**: `/healthz` and `/debug/vars` publicly,
-  pprof only on an optional loopback listener. No metrics exporter, no
-  tracing.
+* **The admin surface is thin**: `/healthz` is the only public endpoint;
+  expvar and pprof are on the optional `LLMGW_ADMIN_ADDR` listener, which
+  compose binds to loopback. No metrics exporter, no tracing, and no
+  authentication on the admin listener itself — it is protected by where
+  it is bound, which is enough for one host and not for a cluster.
 
 ## What I would do differently at scale
 
@@ -689,6 +691,6 @@ cache policy; environment variables for everything operational
 (`LLMGW_ADDR`, `LLMGW_DATABASE_URL`, `LLMGW_DRAIN_TIMEOUT`,
 `LLMGW_WRITE_TIMEOUT`, `LLMGW_ADMIN_ADDR`, `LLMGW_BENCH_METRICS`).
 
-[`docs/DECISIONS.md`](docs/DECISIONS.md) is the design record: 39 entries,
+[`docs/DECISIONS.md`](docs/DECISIONS.md) is the design record: 40 entries,
 each with the context, the decision, the alternative that was rejected, and
 the consequences. It is the best place to start reading.

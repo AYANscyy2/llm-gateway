@@ -64,6 +64,18 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      # The corpus a run discovers lives in GOCACHE/fuzz and is thrown
+      # away with the runner unless it is cached. Without this every push
+      # re-explores the same ground from the seeds; with it the corpus
+      # compounds, which is where most of fuzzing's value comes from.
+      # restore-keys makes each run start from the newest previous corpus.
+      - name: fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build/fuzz
+          key: fuzz-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-${{ runner.os }}-
       # go test runs one fuzz target per invocation, so the targets are
       # listed explicitly rather than matched by a pattern: a target added
       # without a line here would silently never be fuzzed.

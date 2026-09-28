@@ -511,11 +511,17 @@ func TestAuthRequired(t *testing.T) {
 		{"bad key on chat", "/v1/chat/completions", "Bearer llmgw_wrong", 401},
 		{"no key on unknown v1 route", "/v1/whatever", "", 401},
 		{"healthz open", "/healthz", "", 200},
+		// expvar publishes process-wide counters, the command line and
+		// memstats. It belongs to the operator, on LLMGW_ADMIN_ADDR, and
+		// must not be reachable through the public listener at all.
+		{"debug vars not public", "/debug/vars", "", 404},
+		{"debug vars not public with a key", "/debug/vars", "Bearer " + testKey, 404},
+		{"pprof not public", "/debug/pprof/", "", 404},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			method := http.MethodPost
-			if tc.path == "/healthz" {
+			if tc.path == "/healthz" || strings.HasPrefix(tc.path, "/debug/") {
 				method = http.MethodGet
 			}
 			req, _ := http.NewRequest(method, h.gw.URL+tc.path, strings.NewReader(okReq))

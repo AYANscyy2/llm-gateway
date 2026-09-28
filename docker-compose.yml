@@ -43,12 +43,17 @@ services:
       LLMGW_DRAIN_TIMEOUT: 10s
       LLMGW_WRITE_TIMEOUT: 30s
       LLMGW_DATABASE_URL: postgres://llmgw:llmgw@postgres:5432/llmgw?sslmode=disable
+      # pprof and expvar. Published to loopback only on the host below:
+      # profiles and counters describe the process and every tenant's
+      # traffic through it, so they are not part of the public API.
+      LLMGW_ADMIN_ADDR: ":6060"
       ANTHROPIC_API_KEY: mock-key
       OPENAI_API_KEY: mock-key
     volumes:
       - ./config.yaml:/etc/llmgw/config.yaml:ro
     ports:
       - "8080:8080"
+      - "127.0.0.1:6060:6060"
     depends_on:
       postgres:
         condition: service_healthy

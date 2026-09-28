@@ -115,8 +115,12 @@ rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
 rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
   "SELECT count(*) FROM cache_entries WHERE embedding IS NOT NULL AND embedding_model='text-embedding-3-small'")
 [ "$rows" -ge 1 ] || { echo "FAIL: expected stored embeddings, got '$rows'"; exit 1; }
-curl -fsS "$GW/debug/vars" > "$body"
+# expvar lives on the admin listener, not the public one.
+ADMIN="${ADMIN:-http://127.0.0.1:6060}"
+curl -fsS "$ADMIN/debug/vars" > "$body"
 grep -q '"llmgw_cache"' "$body" && grep -q '"exact_hits": [1-9]' "$body" && grep -q '"semantic_hits": [1-9]' "$body" || { echo "FAIL: /debug/vars lacks cache counters: $(head -c 300 "$body")"; exit 1; }
+status=$(curl -sS -o /dev/null -w '%{http_code}' "$GW/debug/vars")
+[ "$status" = "404" ] || { echo "FAIL: /debug/vars must not be served on the public listener (got $status)"; exit 1; }
 rows=$($COMPOSE exec -T postgres psql -U llmgw -d llmgw -tAc \
   "SELECT count(*) FROM usage_events WHERE request_id='smoke-cache-hit' AND status='cache_hit' AND cache_result='exact-hit' AND provider='cache' AND prompt_tokens=0 AND completion_tokens=0 AND cost_nanousd=0 AND saved_cost_nanousd>0 AND attempts=0")
 [ "$rows" = "1" ] || { echo "FAIL: expected a cache_hit usage row with saved cost, got '$rows'"; exit 1; }

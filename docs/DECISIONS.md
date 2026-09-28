@@ -715,8 +715,8 @@ hit, the primary's price applied to the cached usage), `cache_result`,
 `cache_similarity`, and `embedding_tokens` / `embedding_cost_nanousd`
 for 6b. A hit row has `status = cache_hit`, `provider = cache`, zero
 tokens, `attempts = 0`. Counters are `expvar` (`llmgw_cache` at
-`/debug/vars`, unauthenticated like `/healthz`; an admin listener is the
-scale answer): `exact_hits`, `semantic_hits`, `misses`,
+`/debug/vars`, on the public listener at the time; #40 moved it to the
+admin listener): `exact_hits`, `semantic_hits`, `misses`,
 `bypass.<reason>`, `embedding_errors`, `write_drops`, `write_errors`.
 
 **Rejected.** A goroutine per write: no owner, no bound, no drain.
@@ -1326,3 +1326,44 @@ still arrives, in order, with each panicking request getting its own
 well-formed 500. The added wrapper is checked not to hide
 `SetWriteDeadline`, which `sse.Writer` needs for its rolling per-write
 deadline (#8).
+
+## 40. expvar moves to the admin listener (Phase 8)
+
+**Context.** #26 put the cache counters on `expvar` and mounted
+`expvar.Handler()` on the public mux next to `/healthz`, with a code
+comment conceding that a real deployment would bind it elsewhere. #31 then
+built exactly that listener for pprof — `LLMGW_ADMIN_ADDR`, loopback-bound
+in compose — on the reasoning that a profile describes the process and the
+shape of every tenant's traffic through it, so it is not something an API
+client may ask for. That reasoning applies unchanged to expvar, which was
+left where it was.
+
+**Decision.** The public mux serves `/healthz` and `/v1/`, nothing else.
+`expvar` is served only by the admin listener, which already had it
+registered. The default `docker-compose.yml` now sets
+`LLMGW_ADMIN_ADDR: ":6060"` and publishes it as `127.0.0.1:6060`, matching
+the bench compose, so the counters remain reachable for operators and for
+`smoke.sh` without being reachable from outside the host.
+
+What was actually exposed: Go's `expvar` publishes `cmdline` and `memstats`
+by default, alongside `llmgw_cache`. So an unauthenticated client of the
+gateway could read the process command line, heap and GC statistics, and
+per-deployment cache hit rates. None of it is a credential, and the cache
+counters are not per-tenant, but none of it is the client's business
+either, and it is the kind of thing that is free to close now and awkward
+to close after someone builds a dashboard against it.
+
+**Rejected.** Authenticating `/debug/vars` with an API key: it makes a
+tenant credential into an operator credential, which is the wrong direction
+— the fix is a different listener, not a different check on the same one.
+Leaving it and documenting it: the README already documented it as a
+limitation, and a documented hole is still a hole when closing it costs
+three lines.
+
+**Consequences.** `smoke.sh` reads the counters from `127.0.0.1:6060` and
+additionally asserts the public listener answers 404 for `/debug/vars`, so
+a future re-mount fails the build. `TestAuthRequired` pins the same for
+`/debug/vars` and `/debug/pprof/`, with and without a valid key. Anyone
+running the gateway outside compose without `LLMGW_ADMIN_ADDR` set now has
+no expvar endpoint at all; that is the intended default, and the README
+says so.
