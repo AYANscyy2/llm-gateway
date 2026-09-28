@@ -454,33 +454,67 @@ percentage on its own.
 ## Semantic cache threshold
 
 The semantic tier serves a cached answer when cosine similarity to a stored
-entry is at or above a per-model threshold. Too low and it serves a wrong
-answer to a question that merely looks similar; too high and it never fires.
+entry is at or above a per-model threshold. Too low and it answers a question
+it was never asked; too high and it never fires.
+[`scripts/eval-threshold`](scripts/eval-threshold) is the measurement: 42
+labelled pairs — paraphrases that must hit, and near-miss prompts differing by
+a number, a negation or a named entity that must *not* — each embedded exactly
+the way the gateway embeds a request, scored at every threshold from 0.80 to
+0.99. The rule it answers: a cache must never serve a wrong answer, so take
+the lowest threshold with no false hits, then see what recall survives.
 
-`config.yaml` ships **0.95, and that value is not measured.** It is a
-conservative starting point, and the repository says so in both places rather
-than presenting a guess as a result.
+It has been run against `gemini-embedding-001` (via Google's
+OpenAI-compatible endpoint, default dimensions, no task type). Full output:
+[`results/threshold-eval.txt`](results/threshold-eval.txt).
 
-[`scripts/eval-threshold`](scripts/eval-threshold) is the measurement, ready
-to run: 42 labelled pairs — paraphrases that must hit, and near-miss prompts
-that differ by a number, a negation or a named entity and must *not* — each
-embedded exactly the way the gateway embeds a request, scored at every
-threshold from 0.80 to 0.99 for precision, recall and F1. The rule it exists
-to answer: a cache must never serve a wrong answer, so take the lowest
-threshold with no false hits, then check what recall remains.
+| threshold | precision | recall | F1 | false hits | missed |
+|---|---|---|---|---|---|
+| 0.90 | 0.515 | 1.000 | 0.680 | 16 | 0 |
+| 0.93 | 0.607 | 1.000 | 0.756 | 11 | 0 |
+| **0.95** (shipped default) | 0.810 | 1.000 | 0.895 | **4** | 0 |
+| 0.97 | 0.895 | 1.000 | 0.944 | 2 | 0 |
+| 0.98 | 0.923 | 0.706 | 0.800 | 1 | 5 |
+| 0.99 | 1.000 | 0.176 | 0.300 | **0** | 14 |
 
-It needs an embeddings endpoint and costs a fraction of a cent:
+**With this model there is no good threshold.** The first value with zero
+false hits is 0.99, and there recall is 17.6 % — it would serve 3 of 17
+genuine paraphrases and miss the rest. At the shipped 0.95 it catches every
+paraphrase and also serves four wrong answers.
+
+The reason is visible in the raw similarities: this model compresses
+everything near 1.0, and meaning-changing edits score *higher* than real
+paraphrases.
+
+| pair | same question? | similarity |
+|---|---|---|
+| "Set a reminder for 9am tomorrow" / "…for **9pm** tomorrow" | **no** | 0.9870 |
+| "Increase the timeout to 30 seconds" / "…to **60** seconds" | **no** | 0.9790 |
+| "Translate 'good morning' into Spanish" / "How do you say 'good morning' in Spanish?" | yes | 0.9735 |
+| "Increase the timeout to 30 s" / "**Decrease** the timeout to 30 s" | **no** | 0.9514 |
+
+A 9am alarm and a 9pm alarm are more similar to this embedding model than two
+genuine phrasings of the same translation request. No scalar cut-off can
+separate those, so for a cache that must not answer the wrong question, this
+model — in this configuration — is unusable. Gemini's native API exposes a
+`task_type` (and recommends normalisation for reduced dimensions); the
+OpenAI-compatible endpoint used here exposes neither, so this characterises
+that configuration rather than the model's ceiling.
+
+**What this means for the shipped default.** `config.yaml` ships `0.95` and
+that value is **still unmeasured for `text-embedding-3-small`**, which is the
+model it names. What the run above establishes is stronger than a number: a
+threshold guessed without measurement is not conservative, it is unknown —
+0.95 looked safe and produced four wrong answers on a 42-pair set. Before
+enabling the semantic tier on any embedding model, run this script against
+that model and read the false-hit column.
 
 ```bash
 OPENAI_API_KEY=... go run ./scripts/eval-threshold
 ```
 
 Any OpenAI-compatible endpoint works via `-embeddings-url`, `-key-env` and
-`-delay` (for free-tier rate limits). A run against a different model
-justifies a threshold for *that* model only, which is the whole reason this
-is a script and not a test. [#30](docs/DECISIONS.md)
-
----
+`-delay` (for free-tier rate limits). [#30](docs/DECISIONS.md),
+[#36](docs/DECISIONS.md)
 
 ## Limitations
 
@@ -501,7 +535,10 @@ recorded alternative.
 * **A timed-out request may be double-billed upstream.** It may have been
   processed after we gave up; retrying is safe semantically but not
   financially. Accepted, and recorded. [#20](docs/DECISIONS.md)
-* **The semantic threshold is unmeasured** (above).
+* **The semantic threshold is unmeasured for the model config.yaml names**,
+  and the one model it *has* been measured against has no usable threshold at
+  all (above). The tier should be treated as off by default until measured
+  per model.
 * **No request coalescing.** Ten identical concurrent misses make ten
   upstream calls.
 * **The admin surface is thin**: `/healthz` and `/debug/vars` publicly,

@@ -1,0 +1,69 @@
+model=gemini-embedding-001 dims=0 pairs=42
+
+similarity  same   a | b
+0.9938      true   How many bytes are in a kilobyte? | A kilobyte is how many bytes?
+0.9933      true   Summarize the plot of Hamlet in two sentences. | Give a two-sentence summary of Hamlet's plot.
+0.9923      true   What is 2+2? | What's two plus two?
+0.9887      true   Recommend a book about distributed systems. | Suggest a good distributed systems book.
+0.9886      true   Explain what a mutex is in one sentence. | In a single sentence, what is a mutex?
+0.9881      true   What is the capital of France? | Which city is France's capital?
+0.9870      false  Set a reminder for 9am tomorrow. | Set a reminder for 9pm tomorrow.
+0.9866      true   How do I reverse a string in Python? | Python: reverse a string, how?
+0.9857      true   Write a haiku about autumn leaves. | Compose a haiku on falling autumn leaves.
+0.9848      true   What year did World War II end? | When did WWII end?
+0.9836      true   Increase the timeout to 30 seconds. | Bump the timeout up to 30s.
+0.9817      true   Set a reminder for 9am tomorrow. | Remind me tomorrow at 9 in the morning.
+0.9810      true   Should I use tabs or spaces? | Tabs vs spaces: which should I pick?
+0.9796      true   Is 17 a prime number? | Is seventeen prime?
+0.9791      true   List three benefits of unit testing. | Name 3 advantages of writing unit tests.
+0.9790      false  Increase the timeout to 30 seconds. | Increase the timeout to 60 seconds.
+0.9735      true   Translate 'good morning' into Spanish. | How do you say 'good morning' in Spanish?
+0.9725      true   Delete all files in the current directory. | Remove every file from the working directory.
+0.9725      true   Convert 100 Fahrenheit to Celsius. | How many degrees Celsius is 100°F?
+0.9657      false  What is 2+2? | What is 2*2?
+0.9514      false  Increase the timeout to 30 seconds. | Decrease the timeout to 30 seconds.
+0.9476      false  Convert 100 Fahrenheit to Celsius. | Convert 100 Celsius to Fahrenheit.
+0.9461      false  Write a haiku about autumn leaves. | Write a limerick about autumn leaves.
+0.9406      false  How many bytes are in a kilobyte? | How many bytes are in a megabyte?
+0.9405      false  Translate 'good morning' into Spanish. | Translate 'good morning' into French.
+0.9351      false  Recommend a book about distributed systems. | Recommend a book about operating systems.
+0.9336      false  How do I reverse a string in Python? | How do I reverse a list in Python?
+0.9301      false  Translate 'good morning' into Spanish. | Translate 'good night' into Spanish.
+0.9248      false  Convert 100 Fahrenheit to Celsius. | Convert 200 Fahrenheit to Celsius.
+0.9213      false  Explain what a mutex is in one sentence. | Explain what a mutex is in detail with examples.
+0.9204      false  How do I reverse a string in Python? | How do I reverse a string in Go?
+0.9165      false  Summarize the plot of Hamlet in two sentences. | Summarize the plot of Macbeth in two sentences.
+0.9162      false  What is 2+2? | What is 2+3?
+0.8998      false  What year did World War II end? | What year did World War I end?
+0.8955      false  What is the capital of France? | What is the capital of Spain?
+0.8875      false  Explain what a mutex is in one sentence. | Explain what a semaphore is in one sentence.
+0.8865      false  Is 17 a prime number? | Is 27 a prime number?
+0.8815      false  What is the capital of France? | What is the population of France?
+0.8781      false  List three benefits of unit testing. | List three drawbacks of unit testing.
+0.8718      false  Write a haiku about autumn leaves. | Write a haiku about spring blossoms.
+0.8616      false  Delete all files in the current directory. | List all files in the current directory.
+0.8169      false  Should I use tabs or spaces? | Should I use SQL or NoSQL?
+
+threshold  precision  recall  f1     false-hits  missed
+0.80       0.405      1.000   0.576  25          0
+0.81       0.405      1.000   0.576  25          0
+0.82       0.415      1.000   0.586  24          0
+0.83       0.415      1.000   0.586  24          0
+0.84       0.415      1.000   0.586  24          0
+0.85       0.415      1.000   0.586  24          0
+0.86       0.415      1.000   0.586  24          0
+0.87       0.425      1.000   0.596  23          0
+0.88       0.447      1.000   0.618  21          0
+0.89       0.486      1.000   0.654  18          0
+0.90       0.515      1.000   0.680  16          0
+0.91       0.515      1.000   0.680  16          0
+0.92       0.548      1.000   0.708  14          0
+0.93       0.607      1.000   0.756  11          0
+0.94       0.680      1.000   0.810  8           0
+0.95       0.810      1.000   0.895  4           0
+0.96       0.850      1.000   0.919  3           0
+0.97       0.895      1.000   0.944  2           0
+0.98       0.923      0.706   0.800  1           5
+0.99       1.000      0.176   0.300  0           14
+
+A cache must never serve a wrong answer: pick the lowest threshold with no false hits, then check recall.

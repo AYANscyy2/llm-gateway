@@ -1132,3 +1132,52 @@ is a variable of the measurement and not a constant. The semantic tier's
 honest current claim is "correct, and fast while the index is small"; its
 capacity is a few thousand entries until the lookup is reshaped. The exact
 tier is unaffected — it is a btree lookup and serves 400 req/s at 1.3 ms.
+
+## 36. The threshold evaluation, run: one model has no usable threshold (Phase 7b)
+
+**Context.** #30 shipped `threshold: 0.95` marked provisional, with
+`scripts/eval-threshold` committed and unrun because no embedding key was
+available. A Gemini free-tier key made a run possible, against
+`gemini-embedding-001` through Google's OpenAI-compatible endpoint (default
+dimensions, no task type). The script gained `-embeddings-url`, `-key-env` and
+`-delay` for that, since the endpoint's path is not `base_url + /v1/embeddings`.
+
+**Result** (42 labelled pairs, 17 paraphrases that must hit, 25 near-misses
+that must not; full output in `results/threshold-eval.txt`):
+
+| threshold | precision | recall | false hits |
+|---|---|---|---|
+| 0.95 (shipped) | 0.810 | 1.000 | **4** |
+| 0.97 | 0.895 | 1.000 | 2 |
+| 0.98 | 0.923 | 0.706 | 1 |
+| 0.99 | 1.000 | 0.176 | **0** |
+
+**This model has no usable threshold.** The first zero-false-hit value is
+0.99, where recall is 17.6%. The cause is that it compresses similarity near
+1.0 and ranks meaning-changing edits above genuine paraphrases: "9am" vs
+"9pm" scores 0.9870, "timeout to 30 seconds" vs "to 60 seconds" 0.9790, both
+above the true pair "Translate 'good morning' into Spanish" / "How do you say
+'good morning' in Spanish?" at 0.9735. A scalar cut-off cannot separate
+those, so no tuning of `threshold` makes this model safe for a cache that
+must not answer a question it was not asked.
+
+**Decision.** Keep `config.yaml` at `threshold: 0.95` naming
+`text-embedding-3-small`, and keep it marked unmeasured, because the run
+characterises a different model. Do not switch the configured embedding model
+to the measured one: it is the one model now known to be unsuitable. Record
+the run in the README as evidence for a stronger claim than a number — that a
+guessed threshold is not conservative but unknown, since 0.95 looked safe and
+produced four wrong answers on a 42-pair set.
+
+**Rejected.** Presenting the Gemini table as validation of the 0.95 default:
+it is a different model and it *fails* at that threshold. Tuning the pairs
+until a clean threshold appeared: that is fitting the test to the answer.
+Retrying with Gemini's native API and a `task_type` to get a better curve:
+worth doing, but it is a change to the embedding adapter and belongs in its
+own phase, not appended to a documentation phase.
+
+**Consequences.** The README states the semantic tier should be treated as
+off until measured per model, with the false-hit column as the thing to read.
+`-embeddings-url` and `-key-env` mean the next run can be against any
+provider without touching the shipped adapter, whose path contract is
+unchanged.
