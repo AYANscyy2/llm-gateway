@@ -120,3 +120,49 @@ func TestWriter(t *testing.T) {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// TestWriterMultiLineData pins the encoding a fuzzed round trip found
+// missing: a payload with a newline in it must come out the other side
+// as one event with the newline intact, not as two truncated events.
+func TestWriterMultiLineData(t *testing.T) {
+	cases := []struct {
+		name    string
+		data    string
+		want    string // wire bytes
+		wantErr bool
+	}{
+		{"single line unchanged", `{"a":1}`, "data: {\"a\":1}\n\n", false},
+		{"empty", "", "data: \n\n", false},
+		{"two lines", "line1\nline2", "data: line1\ndata: line2\n\n", false},
+		{"trailing newline", "a\n", "data: a\ndata: \n\n", false},
+		{"leading newline", "\na", "data: \ndata: a\n\n", false},
+		{"blank line inside", "a\n\nb", "data: a\ndata: \ndata: b\n\n", false},
+		{"carriage return rejected", "a\rb", "", true},
+		{"crlf rejected", "a\r\nb", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			err := NewWriter(rec, 0).Send(tc.data)
+			if tc.wantErr {
+				if !errors.Is(err, ErrUnencodableData) {
+					t.Fatalf("err = %v, want ErrUnencodableData", err)
+				}
+				if rec.Body.Len() != 0 {
+					t.Errorf("rejected payload still wrote %q", rec.Body.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := rec.Body.String(); got != tc.want {
+				t.Fatalf("wire = %q, want %q", got, tc.want)
+			}
+			evs := readAll(t, NewReader(strings.NewReader(rec.Body.String())))
+			if len(evs) != 1 || evs[0].Data != tc.data {
+				t.Fatalf("round trip = %+v, want one event with %q", evs, tc.data)
+			}
+		})
+	}
+}

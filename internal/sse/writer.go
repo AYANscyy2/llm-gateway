@@ -3,7 +3,9 @@ package sse
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -40,12 +42,42 @@ func (w *Writer) WriteHeader(status int) error {
 	return w.flush()
 }
 
-// Send writes one "data:" event and flushes it.
+// ErrUnencodableData is returned by Send for a payload SSE cannot carry.
+// A carriage return is a line terminator on the wire, so a reader would
+// strip it and hand the peer something different from what was sent;
+// there is no escape for it in the format.
+var ErrUnencodableData = errors.New("sse: data contains a carriage return")
+
+// Send writes one event and flushes it.
+//
+// A payload containing newlines is emitted as several "data:" lines, as
+// the spec requires: the reader joins them back with "\n". Writing the
+// newline raw would end the event at the first one and split a single
+// chunk into several malformed events. Everything is built into one
+// buffer and written once, so an event is never half on the wire.
 func (w *Writer) Send(data string) error {
 	if err := w.setDeadline(); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w.w, "data: %s\n\n", data); err != nil {
+	var err error
+	switch {
+	case strings.ContainsRune(data, '\r'):
+		return fmt.Errorf("%w (%q)", ErrUnencodableData, data)
+	case !strings.ContainsRune(data, '\n'):
+		// Fast path: every payload the gateway sends is JSON or [DONE].
+		_, err = fmt.Fprintf(w.w, "data: %s\n\n", data)
+	default:
+		var b strings.Builder
+		b.Grow(len(data) + 16)
+		for line := range strings.SplitSeq(data, "\n") {
+			b.WriteString("data: ")
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+		b.WriteByte('\n')
+		_, err = io.WriteString(w.w, b.String())
+	}
+	if err != nil {
 		return fmt.Errorf("sse: write: %w", err)
 	}
 	return w.flush()
